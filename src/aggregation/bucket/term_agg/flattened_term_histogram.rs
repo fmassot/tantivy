@@ -15,8 +15,8 @@ use super::{
 };
 use crate::aggregation::agg_data::{AggNode, AggNodeData, AggregationsSegmentCtx};
 use crate::aggregation::bucket::{
-    get_bucket_pos_f64, histogram_dense_range, DenseRange, HistogramAggReqData,
-    SegmentHistogramCollector,
+    first_encoded_value_for_bucket, get_bucket_pos_f64, histogram_dense_range, DenseRange,
+    HistogramAggReqData, SegmentHistogramCollector,
 };
 use crate::aggregation::buffered_sub_aggs::LowCardSubAggBuffer;
 use crate::aggregation::intermediate_agg_result::{
@@ -306,33 +306,6 @@ impl<const NUM_BUCKETS: usize> BucketResolver for LinearBucketResolver<NUM_BUCKE
              them"
         );
     }
-}
-
-/// Finds the first monotonic fast-field value assigned to `target_bucket` or a later bucket. Doing
-/// this binary search once during construction preserves the existing floating-point edge behavior
-/// without paying for conversion/division during collection.
-fn first_encoded_value_for_bucket(
-    mut encoded_lower_bound: u64,
-    mut encoded_upper_bound: u64,
-    target_bucket: usize,
-    hist_req_data: &HistogramAggReqData,
-    base_pos: i64,
-) -> u64 {
-    let field_type = hist_req_data.accessor.column_type();
-    while encoded_lower_bound < encoded_upper_bound {
-        let encoded_midpoint =
-            encoded_lower_bound + (encoded_upper_bound - encoded_lower_bound) / 2;
-        let val = f64_from_fastfield_u64(encoded_midpoint, field_type);
-        let bucket = (get_bucket_pos_f64(val, hist_req_data.req.interval, hist_req_data.offset)
-            as i64
-            - base_pos) as usize;
-        if bucket < target_bucket {
-            encoded_lower_bound = encoded_midpoint + 1;
-        } else {
-            encoded_upper_bound = encoded_midpoint;
-        }
-    }
-    encoded_lower_bound
 }
 
 /// Flattened collector for `terms` (low cardinality) × a single `histogram`/`date_histogram` leaf

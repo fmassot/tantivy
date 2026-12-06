@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 
 use columnar::ColumnType;
+use fastdivide::DividerU64;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use tantivy_bitpacker::minmax;
@@ -481,12 +482,182 @@ impl<B: BucketIdSlot> HistogramBuckets<B> {
     }
 
     /// Consumes the storage, yielding all non-empty bucket entries.
-    fn into_filled_entries(self) -> Vec<SegmentHistogramBucketEntry<B>> {
+    fn into_filled_entries(
+        self,
+        interval: f64,
+        offset: f64,
+    ) -> Vec<SegmentHistogramBucketEntry<B>> {
         match self {
             HistogramBuckets::Sparse(map) => map.into_values().collect(),
-            HistogramBuckets::Dense { buckets, .. } => {
-                buckets.into_iter().filter(|b| b.doc_count > 0).collect()
+            HistogramBuckets::Dense { base_pos, buckets } => buckets
+                .into_iter()
+                .enumerate()
+                .filter(|(_, bucket)| bucket.doc_count > 0)
+                .map(|(idx, mut bucket)| {
+                    bucket.key =
+                        get_bucket_key_from_pos((base_pos + idx as i64) as f64, interval, offset);
+                    bucket
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Maximum number of buckets for which `DenseBucketMapper::Divider` precomputes exact boundary
+/// verification tables (covers e.g. >24h of 1-minute buckets per segment).
+const MAX_DIVIDER_BUCKETS: usize = 2048;
+
+/// Maps monotonic fast-field `u64` values directly to dense bucket indices without per-doc `f64`
+/// division or `ColumnType` dispatch, while remaining bit-identical to `get_bucket_pos_f64`.
+#[derive(Debug)]
+enum DenseBucketMapper {
+    Single,
+    Linear4([u64; 3]),
+    Linear8([u64; 7]),
+    Divider {
+        anchor: u64,
+        divider: DividerU64,
+        starts: Vec<u64>,
+    },
+    None,
+}
+
+impl DenseBucketMapper {
+    fn build(req_data: &HistogramAggReqData, dense_range: DenseRange) -> Self {
+        if req_data.bounds != HistogramBounds::UNBOUNDED {
+            return DenseBucketMapper::None;
+        }
+        let field_type = req_data.accessor.column_type();
+        // Exclude F64 to avoid NaN values bypassing `bounds.contains`.
+        if !matches!(
+            field_type,
+            ColumnType::U64 | ColumnType::I64 | ColumnType::DateTime | ColumnType::Bool
+        ) {
+            return DenseBucketMapper::None;
+        }
+        let Some((min_encoded, max_encoded)) = req_data.accessor.bounds() else {
+            return DenseBucketMapper::None;
+        };
+        let len = dense_range.len;
+        if len == 1 {
+            return DenseBucketMapper::Single;
+        }
+        if len <= 4 {
+            let Some(padding) = max_encoded.checked_add(1) else {
+                return DenseBucketMapper::None;
+            };
+            let mut boundaries = [padding; 3];
+            let mut start = min_encoded;
+            for bucket in 1..len {
+                start = first_encoded_value_for_bucket(
+                    start,
+                    max_encoded,
+                    bucket,
+                    req_data,
+                    dense_range.base_pos,
+                );
+                boundaries[bucket - 1] = start;
             }
+            return DenseBucketMapper::Linear4(boundaries);
+        }
+        if len <= 8 {
+            let Some(padding) = max_encoded.checked_add(1) else {
+                return DenseBucketMapper::None;
+            };
+            let mut boundaries = [padding; 7];
+            let mut start = min_encoded;
+            for bucket in 1..len {
+                start = first_encoded_value_for_bucket(
+                    start,
+                    max_encoded,
+                    bucket,
+                    req_data,
+                    dense_range.base_pos,
+                );
+                boundaries[bucket - 1] = start;
+            }
+            return DenseBucketMapper::Linear8(boundaries);
+        }
+        let interval = req_data.req.interval;
+        if len <= MAX_DIVIDER_BUCKETS
+            && interval >= 1.0
+            && interval.fract() == 0.0
+            && interval <= (u64::MAX / 2) as f64
+        {
+            let step = interval as u64;
+            let mut starts = Vec::with_capacity(len);
+            starts.push(min_encoded);
+            let mut start = min_encoded;
+            for bucket in 1..len {
+                start = first_encoded_value_for_bucket(
+                    start,
+                    max_encoded,
+                    bucket,
+                    req_data,
+                    dense_range.base_pos,
+                );
+                starts.push(start);
+            }
+            let anchor = starts[1].saturating_sub(step);
+            return DenseBucketMapper::Divider {
+                anchor,
+                divider: DividerU64::divide_by(step),
+                starts,
+            };
+        }
+        DenseBucketMapper::None
+    }
+
+    #[inline]
+    fn collect_dense<B>(
+        &self,
+        vals: impl ExactSizeIterator<Item = u64>,
+        buckets: &mut [SegmentHistogramBucketEntry<B>],
+    ) -> bool {
+        match self {
+            DenseBucketMapper::Single => {
+                buckets[0].doc_count += vals.len() as u64;
+                true
+            }
+            DenseBucketMapper::Linear4(boundaries) => {
+                for raw in vals {
+                    let idx = (raw >= boundaries[0]) as usize
+                        + (raw >= boundaries[1]) as usize
+                        + (raw >= boundaries[2]) as usize;
+                    buckets[idx].doc_count += 1;
+                }
+                true
+            }
+            DenseBucketMapper::Linear8(boundaries) => {
+                for raw in vals {
+                    let mut idx = 0;
+                    for &boundary in boundaries {
+                        idx += (raw >= boundary) as usize;
+                    }
+                    buckets[idx].doc_count += 1;
+                }
+                true
+            }
+            DenseBucketMapper::Divider {
+                anchor,
+                divider,
+                starts,
+            } => {
+                let len = starts.len();
+                let last = len - 1;
+                for raw in vals {
+                    let mut idx = (divider.divide(raw.saturating_sub(*anchor)) as usize).min(last);
+                    while idx > 0 && raw < starts[idx] {
+                        idx -= 1;
+                    }
+                    while idx < last && raw >= starts[idx + 1] {
+                        idx += 1;
+                    }
+                    buckets[idx].doc_count += 1;
+                }
+                true
+            }
+            DenseBucketMapper::None => false,
         }
     }
 }
@@ -505,6 +676,8 @@ pub struct SegmentHistogramCollector<B, const SOURCE_CONTAINS_MULTIVALUES: bool>
     /// Theoretical bucket range derived from the column min/max, if dense `Vec` storage is
     /// viable. `None` keeps every parent bucket in the sparse hash map.
     dense_range: Option<DenseRange>,
+    /// Lazily initialized monotonic `u64` bucket mapper used once a parent bucket densifies.
+    dense_mapper: Option<DenseBucketMapper>,
 }
 
 impl<B: BucketIdSlot, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregationCollector
@@ -578,15 +751,27 @@ impl<B: BucketIdSlot, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
                 }
             }
         } else {
-            for val in accessor.iter_vals() {
-                let val = f64_from_fastfield_u64(val, self.column_type);
-                if bounds.contains(val) {
-                    let bucket = store.get_or_create(
-                        get_bucket_pos(val),
-                        &mut self.bucket_id_provider,
-                        |pos| get_bucket_key_from_pos(pos as f64, interval, offset),
-                    );
-                    bucket.doc_count += 1;
+            let handled_dense =
+                if let (false, HistogramBuckets::Dense { buckets, .. }, Some(range)) =
+                    (B::ASSIGNS_ID, &mut *store, dense_range)
+                {
+                    self.dense_mapper
+                        .get_or_insert_with(|| DenseBucketMapper::build(&self.req_data, range))
+                        .collect_dense(accessor.iter_vals(), buckets)
+                } else {
+                    false
+                };
+            if !handled_dense {
+                for val in accessor.iter_vals() {
+                    let val = f64_from_fastfield_u64(val, self.column_type);
+                    if bounds.contains(val) {
+                        let bucket = store.get_or_create(
+                            get_bucket_pos(val),
+                            &mut self.bucket_id_provider,
+                            |pos| get_bucket_key_from_pos(pos as f64, interval, offset),
+                        );
+                        bucket.doc_count += 1;
+                    }
                 }
             }
         }
@@ -649,7 +834,8 @@ impl<B: BucketIdSlot, const SOURCE_CONTAINS_MULTIVALUES: bool>
         agg_data: &AggregationsSegmentCtx,
         histogram: HistogramBuckets<B>,
     ) -> crate::Result<IntermediateBucketResult> {
-        let filled = histogram.into_filled_entries();
+        let filled =
+            histogram.into_filled_entries(self.req_data.req.interval, self.req_data.offset);
         let mut buckets = Vec::with_capacity(filled.len());
 
         for bucket in filled {
@@ -685,6 +871,7 @@ impl<B: BucketIdSlot, const SOURCE_CONTAINS_MULTIVALUES: bool>
             column_type,
             bucket_id_provider: BucketIdProvider::default(),
             dense_range,
+            dense_mapper: None,
         }
     }
 }
@@ -703,6 +890,7 @@ impl SegmentHistogramCollector<(), false> {
             column_type,
             bucket_id_provider: BucketIdProvider::default(),
             dense_range: None,
+            dense_mapper: None,
         }
     }
 
@@ -793,6 +981,32 @@ fn build_histogram_collector_with_cardinality<const SOURCE_CONTAINS_MULTIVALUES:
 #[inline]
 pub(crate) fn get_bucket_pos_f64(val: f64, interval: f64, offset: f64) -> f64 {
     ((val - offset) / interval).floor()
+}
+
+/// Binary-searches monotonic fast-field `u64` space for the first encoded value that maps to at
+/// least `target_bucket` relative to `base_pos` under [`get_bucket_pos_f64`].
+pub(crate) fn first_encoded_value_for_bucket(
+    mut encoded_lower_bound: u64,
+    mut encoded_upper_bound: u64,
+    target_bucket: usize,
+    hist_req_data: &HistogramAggReqData,
+    base_pos: i64,
+) -> u64 {
+    let field_type = hist_req_data.accessor.column_type();
+    while encoded_lower_bound < encoded_upper_bound {
+        let encoded_midpoint =
+            encoded_lower_bound + (encoded_upper_bound - encoded_lower_bound) / 2;
+        let val = f64_from_fastfield_u64(encoded_midpoint, field_type);
+        let bucket = (get_bucket_pos_f64(val, hist_req_data.req.interval, hist_req_data.offset)
+            as i64
+            - base_pos) as usize;
+        if bucket < target_bucket {
+            encoded_lower_bound = encoded_midpoint + 1;
+        } else {
+            encoded_upper_bound = encoded_midpoint;
+        }
+    }
+    encoded_lower_bound
 }
 
 /// Computes the dense bucket range for a column from its min/max value (clamped to the histogram
@@ -2019,6 +2233,72 @@ mod tests {
         // Make sure the result structure is correct
         assert_eq!(res["myhisto"]["buckets"].as_array().unwrap().len(), 0);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_dense_bucket_mapper_matches_f64_across_sizes() -> crate::Result<()> {
+        use std::collections::BTreeMap;
+
+        use crate::schema::{DateOptions, DateTimePrecision, Schema, FAST};
+        use crate::{DateTime, Index};
+
+        // Exercise Single (1), Linear4 (4), Linear8 (7), and Divider (25) with nanosecond
+        // DateTime values above 2^53 (where f64 rounding occurs near bucket boundaries).
+        let base_ns: i64 = 1_758_585_600_000_000_000;
+        let minute_ns: i64 = 60_000_000_000;
+        for num_minutes in [1i64, 4, 7, 25] {
+            let mut schema_builder = Schema::builder();
+            let ts = schema_builder.add_date_field(
+                "ts",
+                DateOptions::from(FAST).set_precision(DateTimePrecision::Nanoseconds),
+            );
+            let index = Index::create_in_ram(schema_builder.build());
+            let mut writer = index.writer_for_tests()?;
+            let mut expected: BTreeMap<i64, u64> = BTreeMap::new();
+            // Insert >64 docs across all buckets so HistogramBuckets triggers densification.
+            for rep in 0..40i64 {
+                for min in 0..num_minutes {
+                    let jitter = match rep % 4 {
+                        0 => 0,
+                        1 => -100, // within f64 rounding ULP of the minute boundary
+                        2 => 100,
+                        _ => 30_000_000_000,
+                    };
+                    let val_ns = (base_ns + min * minute_ns + jitter).max(base_ns);
+                    writer.add_document(doc!(ts => DateTime::from_timestamp_nanos(val_ns)))?;
+                    let bucket_key = (get_bucket_pos_f64(val_ns as f64, minute_ns as f64, 0.0)
+                        * minute_ns as f64) as i64;
+                    *expected.entry(bucket_key).or_insert(0) += 1;
+                }
+            }
+            writer.commit()?;
+            let reader = index.reader()?;
+            let agg_req: Aggregations = serde_json::from_value(json!({
+                "by_min": {
+                    "date_histogram": {
+                        "field": "ts",
+                        "fixed_interval": "60s",
+                        "min_doc_count": 1
+                    }
+                }
+            }))?;
+            let collector = AggregationCollector::from_aggs(agg_req, Default::default());
+            let agg_res = reader.searcher().search(&AllQuery, &collector)?;
+            let res: Value = serde_json::from_str(&serde_json::to_string(&agg_res)?)?;
+            let buckets = res["by_min"]["buckets"].as_array().unwrap();
+            let got: BTreeMap<i64, u64> = buckets
+                .iter()
+                .map(|b| {
+                    // date_histogram JSON keys are in ms; multiply by 1e6 for ns comparison.
+                    (
+                        (b["key"].as_f64().unwrap() * 1_000_000.0) as i64,
+                        b["doc_count"].as_u64().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(got, expected, "mismatch for num_minutes={num_minutes}");
+        }
         Ok(())
     }
 }
