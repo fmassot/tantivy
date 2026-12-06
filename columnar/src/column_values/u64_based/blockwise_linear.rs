@@ -229,8 +229,12 @@ impl ColumnValues for BlockwiseLinearReader {
         let idx_within_block = idx % BLOCK_SIZE;
         let block = &self.blocks[block_id];
         let interpoled_val: u64 = block.line.eval(idx_within_block);
-        let block_bytes = &self.data[block.data_start_offset..];
-        let bitpacked_diff = block.bit_unpacker.get(idx_within_block, block_bytes);
+        let bitpacked_diff = if block.bit_unpacker.bit_width() == 0 {
+            0
+        } else {
+            let block_bytes = &self.data[block.data_start_offset..];
+            block.bit_unpacker.get(idx_within_block, block_bytes)
+        };
         // TODO optimize me! the line parameters could be tweaked to include the multiplication and
         // remove the dependency.
         self.stats.min_value
@@ -239,6 +243,40 @@ impl ColumnValues for BlockwiseLinearReader {
                 .gcd
                 .get()
                 .wrapping_mul(interpoled_val.wrapping_add(bitpacked_diff))
+    }
+
+    fn get_vals(&self, indexes: &[u32], output: &mut [u64]) {
+        assert_eq!(indexes.len(), output.len());
+        let min_val = self.stats.min_value;
+        let gcd = self.stats.gcd.get();
+        let mut pos = 0;
+        while pos < indexes.len() {
+            let block_id = indexes[pos] / BLOCK_SIZE;
+            let mut end = pos + 1;
+            while end < indexes.len() && indexes[end] / BLOCK_SIZE == block_id {
+                end += 1;
+            }
+            let block = &self.blocks[block_id as usize];
+            if block.bit_unpacker.bit_width() == 0 {
+                if block.line.slope == 0 {
+                    let const_val = min_val + gcd.wrapping_mul(block.line.intercept);
+                    output[pos..end].fill(const_val);
+                } else {
+                    for (out, &idx) in output[pos..end].iter_mut().zip(&indexes[pos..end]) {
+                        *out = min_val + gcd.wrapping_mul(block.line.eval(idx % BLOCK_SIZE));
+                    }
+                }
+            } else {
+                let block_bytes = &self.data[block.data_start_offset..];
+                for (out, &idx) in output[pos..end].iter_mut().zip(&indexes[pos..end]) {
+                    let within = idx % BLOCK_SIZE;
+                    let interpolated = block.line.eval(within);
+                    let diff = block.bit_unpacker.get(within, block_bytes);
+                    *out = min_val + gcd.wrapping_mul(interpolated.wrapping_add(diff));
+                }
+            }
+            pos = end;
+        }
     }
 
     #[inline(always)]
@@ -323,6 +361,53 @@ mod tests {
         )
         .unwrap();
         assert_eq!(actual_compression_rate, 0.175);
+    }
+
+    #[test]
+    fn test_blockwise_linear_get_vals_mixed_blocks() {
+        // Block 0: constant (bit_width == 0, slope == 0)
+        // Block 1: exact linear (bit_width == 0, slope != 0)
+        // Block 2: non-zero residuals (bit_width > 0)
+        // All multiples of 5 with min = 100 to also exercise min_value and gcd > 1.
+        let mut vals = Vec::with_capacity(1600);
+        vals.extend(std::iter::repeat_n(150u64, 512));
+        vals.extend((0..512u64).map(|i| 100 + i * 10));
+        vals.extend((0..576u64).map(|i| 100 + ((i * 37) % 19) * 5));
+
+        let mut bytes = Vec::new();
+        let stats = ColumnStats {
+            gcd: std::num::NonZeroU64::new(5).unwrap(),
+            min_value: *vals.iter().min().unwrap(),
+            max_value: *vals.iter().max().unwrap(),
+            num_rows: vals.len() as u32,
+        };
+        BlockwiseLinearCodec::serialize(&stats, vals.iter().copied(), &mut bytes).unwrap();
+        let reader = BlockwiseLinearCodec::load(OwnedBytes::new(bytes)).unwrap();
+        assert_eq!(reader.blocks[0].bit_unpacker.bit_width(), 0);
+        assert_eq!(reader.blocks[0].line.slope, 0);
+        assert_eq!(reader.blocks[1].bit_unpacker.bit_width(), 0);
+        assert_ne!(reader.blocks[1].line.slope, 0);
+        assert!(reader.blocks[2].bit_unpacker.bit_width() > 0);
+
+        // Sorted batch crossing all three block types (plus tail block).
+        let sorted_idxs: Vec<u32> = (0..vals.len() as u32).step_by(3).collect();
+        let mut out = vec![0u64; sorted_idxs.len()];
+        reader.get_vals(&sorted_idxs, &mut out);
+        for (&idx, &got) in sorted_idxs.iter().zip(&out) {
+            assert_eq!(got, vals[idx as usize], "sorted mismatch at idx={idx}");
+            assert_eq!(reader.get_val(idx), vals[idx as usize]);
+        }
+
+        // Unsorted batch jumping across blocks.
+        let unsorted_idxs = vec![1599, 0, 511, 512, 700, 1023, 1024, 12, 13, 14, 1500, 512];
+        let mut unsorted_out = vec![0u64; unsorted_idxs.len()];
+        reader.get_vals(&unsorted_idxs, &mut unsorted_out);
+        for (&idx, &got) in unsorted_idxs.iter().zip(&unsorted_out) {
+            assert_eq!(got, vals[idx as usize], "unsorted mismatch at idx={idx}");
+        }
+
+        // Empty batch.
+        reader.get_vals(&[], &mut []);
     }
 
     #[test]
