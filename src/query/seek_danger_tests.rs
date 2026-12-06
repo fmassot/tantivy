@@ -28,7 +28,6 @@ enum Kind {
     PhrasePrefix,
     FastFieldRange,
     Predicate,
-    ScorerWrapper,
 }
 
 // One entry per override, not merely per source file. The inventory test below
@@ -71,7 +70,6 @@ implementations! {
     ("phrase_prefix_query/phrase_prefix_scorer.rs", PhrasePrefix, query_seek_danger_phrase_prefix),
     ("range_query/fast_field_range_doc_set.rs", FastFieldRange, query_seek_danger_fast_field_range),
     ("doc_predicate_query/mod.rs", Predicate, query_seek_danger_predicate),
-    ("disjunction.rs", ScorerWrapper, query_seek_danger_scorer_wrapper),
 }
 
 #[derive(Clone, Debug)]
@@ -122,9 +120,6 @@ impl Expr {
             Kind::Predicate => Box::new(DocPredicateQuery::from(FunctionPredicate::from(
                 |_: &SegmentReader| Ok(|doc: DocId| doc.is_multiple_of(13)),
             ))),
-            // ScorerWrapper is private to Disjunction and its override is not
-            // called by Disjunction's normal traversal. Exercise it directly.
-            Kind::ScorerWrapper => left,
         }
     }
 }
@@ -133,12 +128,7 @@ fn expressions() -> impl Strategy<Value = Expr> {
     (0usize..3, any::<bool>())
         .prop_map(|(field, order)| Expr::Term(field, order))
         .prop_recursive(3, 16, 2, |inner| {
-            // ScorerWrapper is exercised directly as a root, not a Query.
-            let kinds: Vec<_> = IMPLEMENTATIONS
-                .iter()
-                .map(|&(_, kind)| kind)
-                .filter(|kind| !matches!(kind, Kind::ScorerWrapper))
-                .collect();
+            let kinds: Vec<_> = IMPLEMENTATIONS.iter().map(|&(_, kind)| kind).collect();
             (prop::sample::select(kinds), inner.clone(), inner)
                 .prop_map(|(kind, left, right)| Expr::Node(kind, Box::new(left), Box::new(right)))
         })
@@ -189,19 +179,11 @@ fn scorer(expr: &Expr, scoring: bool) -> Box<dyn Scorer> {
     } else {
         EnableScoring::disabled_from_searcher(&fixture.searcher)
     };
-    let scorer = query
+    query
         .weight(enable)
         .unwrap()
         .scorer(fixture.searcher.segment_reader(0), 1.0)
-        .unwrap();
-    if matches!(expr, Expr::Node(Kind::ScorerWrapper, _, _)) {
-        Box::new(ConstScorer::new(
-            super::disjunction::seek_danger_test_wrapper(scorer),
-            1.0,
-        ))
-    } else {
-        scorer
-    }
+        .unwrap()
 }
 
 /// The oracle uses only advance. After a miss, the tested scorer receives ONLY

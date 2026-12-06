@@ -1,97 +1,65 @@
-use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use common::TinySet;
 
-use crate::docset::SeekDangerResult;
+use crate::docset::{DocSet, COLLECT_BLOCK_BUFFER_LEN, TERMINATED};
 use crate::query::score_combiner::DoNothingCombiner;
 use crate::query::{ScoreCombiner, Scorer};
-use crate::{DocId, DocSet, Score, TERMINATED};
+use crate::{DocId, Score};
 
-/// `Disjunction` is responsible for merging `DocSet` from multiple
-/// source. Specifically, It takes the union of two or more `DocSet`s
-/// then filtering out elements that appear fewer times than a
-/// specified threshold.
+const HORIZON: u32 = 64 * 64;
+const HORIZON_NUM_TINYBITSETS: usize = HORIZON as usize / 64;
+
+/// `Disjunction` merges multiple `Scorer`s and yields documents matched by at least
+/// `minimum_matches_required` of them.
+///
+/// Mirrors [`BufferedUnionScorer`](crate::query::BufferedUnionScorer): accumulates hit counts and
+/// combined scores over a 4096-doc sliding window instead of maintaining a per-doc binary heap.
 pub struct Disjunction<TScorer, TScoreCombiner = DoNothingCombiner> {
-    chains: BinaryHeap<ScorerWrapper<TScorer>>,
+    scorers: Vec<TScorer>,
     minimum_matches_required: usize,
-    score_combiner: TScoreCombiner,
-
+    bitsets: Box<[TinySet; HORIZON_NUM_TINYBITSETS]>,
+    counts: Box<[u32; HORIZON as usize]>,
+    scores: Box<[TScoreCombiner; HORIZON as usize]>,
+    bucket_idx: usize,
+    window_start_doc: DocId,
     current_doc: DocId,
     current_score: Score,
 }
 
-/// A wrapper around a `Scorer` that caches the current `doc_id` and implements the `DocSet` trait.
-/// Also, the `Ord` trait and it's family are implemented reversely. So that we can combine
-/// `std::BinaryHeap<ScorerWrapper<T>>` to gain a min-heap with current doc id as key.
-struct ScorerWrapper<T> {
-    scorer: T,
-    current_doc: DocId,
-}
-
-#[cfg(test)]
-pub(super) fn seek_danger_test_wrapper(scorer: Box<dyn Scorer>) -> impl DocSet {
-    ScorerWrapper::new(scorer)
-}
-
-impl<T: Scorer> ScorerWrapper<T> {
-    fn new(scorer: T) -> Self {
-        let current_doc = scorer.doc();
-        Self {
-            scorer,
-            current_doc,
+#[inline(never)]
+fn refill_window<TScorer: Scorer, TScoreCombiner: ScoreCombiner>(
+    scorers: &mut Vec<TScorer>,
+    minimum_matches_required: u32,
+    bitsets: &mut [TinySet; HORIZON_NUM_TINYBITSETS],
+    counts: &mut [u32; HORIZON as usize],
+    scores: &mut [TScoreCombiner; HORIZON as usize],
+    window_start_doc: DocId,
+) -> bool {
+    let horizon = window_start_doc.saturating_add(HORIZON).min(TERMINATED);
+    counts.fill(0);
+    let mut matched_any = false;
+    for scorer in scorers.iter_mut() {
+        loop {
+            let doc = scorer.doc();
+            if doc >= horizon {
+                break;
+            }
+            let delta = (doc - window_start_doc) as usize;
+            let prev_count = counts[delta];
+            let next_count = prev_count + 1;
+            counts[delta] = next_count;
+            if prev_count == 0 {
+                scores[delta].clear();
+            }
+            scores[delta].update(scorer);
+            if next_count == minimum_matches_required {
+                bitsets[delta / 64].insert_mut((delta % 64) as u32);
+                matched_any = true;
+            }
+            scorer.advance();
         }
     }
-}
-
-impl<T: Scorer> PartialEq for ScorerWrapper<T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.doc() == other.doc()
-    }
-}
-
-impl<T: Scorer> Eq for ScorerWrapper<T> {}
-
-impl<T: Scorer> PartialOrd for ScorerWrapper<T> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<T: Scorer> Ord for ScorerWrapper<T> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.doc().cmp(&other.doc()).reverse()
-    }
-}
-
-impl<T: Scorer> DocSet for ScorerWrapper<T> {
-    fn advance(&mut self) -> DocId {
-        let doc_id = self.scorer.advance();
-        self.current_doc = doc_id;
-        doc_id
-    }
-    fn seek(&mut self, target: DocId) -> DocId {
-        let doc_id = self.scorer.seek(target);
-        self.current_doc = doc_id;
-        doc_id
-    }
-    fn seek_danger(&mut self, target: DocId) -> SeekDangerResult {
-        let result = self.scorer.seek_danger(target);
-        if result == SeekDangerResult::Found {
-            self.current_doc = target;
-        }
-        result
-    }
-
-    fn doc(&self) -> DocId {
-        self.current_doc
-    }
-
-    fn size_hint(&self) -> u32 {
-        self.scorer.size_hint()
-    }
-
-    fn cost(&self) -> u64 {
-        self.scorer.cost()
-    }
+    scorers.retain(|scorer| scorer.doc() != TERMINATED);
+    matched_any
 }
 
 impl<TScorer: Scorer, TScoreCombiner: ScoreCombiner> Disjunction<TScorer, TScoreCombiner> {
@@ -104,22 +72,92 @@ impl<TScorer: Scorer, TScoreCombiner: ScoreCombiner> Disjunction<TScorer, TScore
             minimum_matches_required > 1,
             "union scorer works better if just one matches required"
         );
-        let chains = docsets
+        let scorers: Vec<TScorer> = docsets
             .into_iter()
-            .map(|doc| ScorerWrapper::new(doc))
+            .filter(|scorer| scorer.doc() != TERMINATED)
             .collect();
+        let bitsets = Box::new([TinySet::empty(); HORIZON_NUM_TINYBITSETS]);
+        let counts: Box<[u32; HORIZON as usize]> = vec![0u32; HORIZON as usize]
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .unwrap();
+        let scores: Box<[TScoreCombiner; HORIZON as usize]> =
+            vec![score_combiner; HORIZON as usize]
+                .into_boxed_slice()
+                .try_into()
+                .ok()
+                .unwrap();
         let mut disjunction = Self {
-            chains,
-            score_combiner,
-            current_doc: TERMINATED,
+            scorers,
             minimum_matches_required,
+            bitsets,
+            counts,
+            scores,
+            bucket_idx: HORIZON_NUM_TINYBITSETS,
+            window_start_doc: 0,
+            current_doc: TERMINATED,
             current_score: 0.0,
         };
-        if minimum_matches_required > disjunction.chains.len() {
-            return disjunction;
+        if disjunction.refill() {
+            disjunction.advance();
         }
-        disjunction.advance();
         disjunction
+    }
+
+    #[inline(never)]
+    fn refill(&mut self) -> bool {
+        let min_match = self.minimum_matches_required;
+        while self.scorers.len() >= min_match {
+            let min_doc = self.scorers.iter().map(DocSet::doc).min().unwrap();
+            let horizon = min_doc.saturating_add(HORIZON).min(TERMINATED);
+            // If fewer than `min_match` scorers land inside `[min_doc, horizon)`, no document in
+            // this window can satisfy the threshold. Jump trailing scorers to the `min_match`-th
+            // smallest doc directly.
+            let in_window = self
+                .scorers
+                .iter()
+                .filter(|scorer| scorer.doc() < horizon)
+                .count();
+            if in_window < min_match {
+                let mut docs: Vec<DocId> = self.scorers.iter().map(DocSet::doc).collect();
+                let (_, &mut pivot, _) = docs.select_nth_unstable(min_match - 1);
+                for scorer in &mut self.scorers {
+                    if scorer.doc() < pivot {
+                        scorer.seek(pivot);
+                    }
+                }
+                self.scorers.retain(|scorer| scorer.doc() != TERMINATED);
+                continue;
+            }
+            self.window_start_doc = min_doc;
+            self.bucket_idx = 0;
+            if refill_window(
+                &mut self.scorers,
+                min_match as u32,
+                &mut self.bitsets,
+                &mut self.counts,
+                &mut self.scores,
+                min_doc,
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn advance_buffered(&mut self) -> bool {
+        while self.bucket_idx < HORIZON_NUM_TINYBITSETS {
+            if let Some(val) = self.bitsets[self.bucket_idx].pop_lowest() {
+                let delta = val + (self.bucket_idx as u32) * 64;
+                self.current_doc = self.window_start_doc + delta;
+                self.current_score = self.scores[delta as usize].score();
+                return true;
+            }
+            self.bucket_idx += 1;
+        }
+        false
     }
 }
 
@@ -127,33 +165,80 @@ impl<TScorer: Scorer, TScoreCombiner: ScoreCombiner> DocSet
     for Disjunction<TScorer, TScoreCombiner>
 {
     fn advance(&mut self) -> DocId {
-        let mut current_num_matches = 0;
-        while let Some(mut candidate) = self.chains.pop() {
-            let next = candidate.doc();
-            if next != TERMINATED {
-                // Peek next doc.
-                if self.current_doc != next {
-                    if current_num_matches >= self.minimum_matches_required {
-                        self.chains.push(candidate);
-                        self.current_score = self.score_combiner.score();
-                        return self.current_doc;
-                    }
-                    // Reset current_num_matches and scores.
-                    current_num_matches = 0;
-                    self.current_doc = next;
-                    self.score_combiner.clear();
-                }
-                current_num_matches += 1;
-                self.score_combiner.update(&mut candidate.scorer);
-                candidate.advance();
-                self.chains.push(candidate);
+        loop {
+            if self.advance_buffered() {
+                return self.current_doc;
+            }
+            if !self.refill() {
+                self.current_doc = TERMINATED;
+                self.current_score = 0.0;
+                return TERMINATED;
             }
         }
-        if current_num_matches < self.minimum_matches_required {
-            self.current_doc = TERMINATED;
+    }
+
+    fn fill_buffer(&mut self, buffer: &mut [DocId; COLLECT_BLOCK_BUFFER_LEN]) -> usize {
+        if self.current_doc == TERMINATED {
+            return 0;
         }
-        self.current_score = self.score_combiner.score();
-        self.current_doc
+        buffer[0] = self.current_doc;
+        let mut count = 1;
+        loop {
+            while self.bucket_idx < HORIZON_NUM_TINYBITSETS {
+                let mut tinyset = self.bitsets[self.bucket_idx];
+                while let Some(val) = tinyset.pop_lowest() {
+                    let delta = val + (self.bucket_idx as u32) * 64;
+                    self.current_doc = self.window_start_doc + delta;
+                    if count >= COLLECT_BLOCK_BUFFER_LEN {
+                        self.bitsets[self.bucket_idx] = tinyset;
+                        return COLLECT_BLOCK_BUFFER_LEN;
+                    }
+                    buffer[count] = self.current_doc;
+                    count += 1;
+                }
+                self.bitsets[self.bucket_idx] = TinySet::empty();
+                self.bucket_idx += 1;
+            }
+            if !self.refill() {
+                self.current_doc = TERMINATED;
+                return count;
+            }
+        }
+    }
+
+    fn seek(&mut self, target: DocId) -> DocId {
+        if self.current_doc >= target {
+            return self.current_doc;
+        }
+        let gap = target - self.window_start_doc;
+        if gap < HORIZON {
+            let new_bucket_idx = gap as usize / 64;
+            for obsolete in &mut self.bitsets[self.bucket_idx..new_bucket_idx] {
+                obsolete.clear();
+            }
+            self.bucket_idx = new_bucket_idx;
+            let mut doc = self.current_doc;
+            while doc < target {
+                doc = self.advance();
+            }
+            return doc;
+        }
+        for obsolete in &mut self.bitsets[self.bucket_idx..] {
+            obsolete.clear();
+        }
+        self.bucket_idx = HORIZON_NUM_TINYBITSETS;
+        for scorer in &mut self.scorers {
+            if scorer.doc() < target {
+                scorer.seek(target);
+            }
+        }
+        self.scorers.retain(|scorer| scorer.doc() != TERMINATED);
+        if !self.refill() {
+            self.current_doc = TERMINATED;
+            self.current_score = 0.0;
+            return TERMINATED;
+        }
+        self.advance()
     }
 
     #[inline]
@@ -162,7 +247,7 @@ impl<TScorer: Scorer, TScoreCombiner: ScoreCombiner> DocSet
     }
 
     fn size_hint(&self) -> u32 {
-        self.chains
+        self.scorers
             .iter()
             .map(|docset| docset.size_hint())
             .max()
@@ -170,11 +255,34 @@ impl<TScorer: Scorer, TScoreCombiner: ScoreCombiner> DocSet
     }
 
     fn cost(&self) -> u64 {
-        self.chains
+        self.scorers
             .iter()
             .map(|docset| docset.cost())
             .max()
             .unwrap_or(0u64)
+    }
+
+    fn count_including_deleted(&mut self) -> u32 {
+        if self.current_doc == TERMINATED {
+            return 0;
+        }
+        let mut count = self.bitsets[self.bucket_idx..]
+            .iter()
+            .map(|bitset| bitset.len())
+            .sum::<u32>()
+            + 1;
+        for bitset in &mut self.bitsets[self.bucket_idx..] {
+            bitset.clear();
+        }
+        while self.refill() {
+            count += self.bitsets.iter().map(|bitset| bitset.len()).sum::<u32>();
+            for bitset in self.bitsets.iter_mut() {
+                bitset.clear();
+            }
+        }
+        self.bucket_idx = HORIZON_NUM_TINYBITSETS;
+        self.current_doc = TERMINATED;
+        count
     }
 }
 
@@ -355,5 +463,62 @@ mod tests {
         assert_eq!(scorer.score(), 3.0);
         assert_eq!(scorer.advance(), 3);
         assert_eq!(scorer.score(), 2.0);
+    }
+
+    #[test]
+    fn test_seek_and_fill_buffer_across_windows() {
+        use crate::docset::COLLECT_BLOCK_BUFFER_LEN;
+
+        let list_a: Vec<u32> = (0..10_000).step_by(2).collect();
+        let list_b: Vec<u32> = (0..10_000).step_by(3).collect();
+        let list_c: Vec<u32> = vec![50, 4096, 4097, 50_000, 50_001];
+        let list_d: Vec<u32> = vec![50_000, 100_000];
+        let lists = vec![list_a, list_b, list_c, list_d];
+        let expected = conjunct(&lists, 2);
+
+        let make = || {
+            Disjunction::new(
+                lists
+                    .iter()
+                    .cloned()
+                    .map(|docs| ConstScorer::new(VecDocSet::from(docs), 1.5)),
+                SumCombiner::default(),
+                2,
+            )
+        };
+
+        // fill_buffer matches exact output.
+        let mut buffered = make();
+        let mut got = Vec::new();
+        let mut buf = [0u32; COLLECT_BLOCK_BUFFER_LEN];
+        loop {
+            let filled = buffered.fill_buffer(&mut buf);
+            if filled == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..filled]);
+        }
+        assert_eq!(got, expected);
+
+        // count_including_deleted matches exact length.
+        assert_eq!(make().count_including_deleted() as usize, expected.len());
+
+        // seek within window, across windows, over large gap (pivot skip), and to TERMINATED.
+        let mut seeker = make();
+        for &target in &[0u32, 7, 50, 4095, 4096, 4097, 9996, 49_999, 50_000, 50_001] {
+            let exp_doc = expected
+                .iter()
+                .copied()
+                .find(|&doc| doc >= target)
+                .unwrap_or(TERMINATED);
+            assert_eq!(seeker.seek(target), exp_doc);
+            if exp_doc != TERMINATED {
+                let match_count = lists
+                    .iter()
+                    .filter(|l| l.binary_search(&exp_doc).is_ok())
+                    .count();
+                assert_eq!(seeker.score(), match_count as f32 * 1.5);
+            }
+        }
     }
 }
