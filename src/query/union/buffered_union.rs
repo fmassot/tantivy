@@ -1,6 +1,8 @@
 use common::TinySet;
 
-use crate::docset::{DocSet, COLLECT_BLOCK_BUFFER_LEN, TERMINATED};
+use crate::docset::{
+    DocSet, BLOCK_NUM_TINYBITSETS, BLOCK_WINDOW, COLLECT_BLOCK_BUFFER_LEN, TERMINATED,
+};
 use crate::query::score_combiner::{DoNothingCombiner, ScoreCombiner};
 use crate::query::size_hint::estimate_union;
 use crate::query::Scorer;
@@ -49,7 +51,38 @@ fn refill<TScorer: Scorer, TScoreCombiner: ScoreCombiner>(
     score_combiner: &mut [TScoreCombiner; HORIZON as usize],
     min_doc: DocId,
 ) {
-    let horizon = min_doc + HORIZON;
+    let horizon = min_doc.saturating_add(HORIZON).min(TERMINATED);
+    if !TScoreCombiner::NEEDS_SCORING {
+        const NUM_CHUNKS: usize = HORIZON_NUM_TINYBITSETS / BLOCK_NUM_TINYBITSETS;
+        const _: () = assert!(HORIZON_NUM_TINYBITSETS % BLOCK_NUM_TINYBITSETS == 0);
+        for scorer in scorers.iter_mut() {
+            let mut doc = scorer.doc();
+            if doc >= horizon {
+                continue;
+            }
+            for chunk_idx in 0..NUM_CHUNKS {
+                let chunk_start = min_doc.saturating_add(chunk_idx as u32 * BLOCK_WINDOW);
+                if chunk_start >= TERMINATED {
+                    break;
+                }
+                let chunk_end = chunk_start.saturating_add(BLOCK_WINDOW).min(TERMINATED);
+                if doc >= chunk_end {
+                    continue;
+                }
+                let base = chunk_idx * BLOCK_NUM_TINYBITSETS;
+                let chunk_mask: &mut [TinySet; BLOCK_NUM_TINYBITSETS] = (&mut bitsets
+                    [base..base + BLOCK_NUM_TINYBITSETS])
+                    .try_into()
+                    .unwrap();
+                doc = scorer.fill_bitset_block(chunk_start, chunk_mask);
+                if doc >= horizon {
+                    break;
+                }
+            }
+        }
+        scorers.retain(|scorer| scorer.doc() != TERMINATED);
+        return;
+    }
     for scorer in scorers.iter_mut() {
         loop {
             let doc = scorer.doc();

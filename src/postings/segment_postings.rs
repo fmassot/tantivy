@@ -1,8 +1,8 @@
-use common::HasLen;
 #[cfg(test)]
 use common::OwnedBytes;
+use common::{HasLen, TinySet};
 
-use crate::docset::{DocSet, COLLECT_BLOCK_BUFFER_LEN};
+use crate::docset::{DocSet, BLOCK_NUM_TINYBITSETS, BLOCK_WINDOW, COLLECT_BLOCK_BUFFER_LEN};
 use crate::fastfield::AliveBitSet;
 use crate::positions::PositionReader;
 use crate::postings::compression::COMPRESSION_BLOCK_SIZE;
@@ -236,6 +236,86 @@ impl DocSet for SegmentPostings {
     fn size_hint(&self) -> u32 {
         self.len() as u32
     }
+
+    fn fill_bitset_block(
+        &mut self,
+        min_doc: DocId,
+        mask: &mut [TinySet; BLOCK_NUM_TINYBITSETS],
+    ) -> DocId {
+        if self.doc() < min_doc {
+            self.seek(min_doc);
+        }
+        let horizon = min_doc.saturating_add(BLOCK_WINDOW).min(TERMINATED);
+        loop {
+            let docs = self.block_cursor.docs();
+            if self.cur >= docs.len() {
+                return TERMINATED;
+            }
+            let first_doc = docs[self.cur];
+            if first_doc >= horizon {
+                return first_doc;
+            }
+            let remaining = (docs.len() - self.cur) as u32;
+            let last_doc = docs[docs.len() - 1];
+            let is_contiguous = last_doc - first_doc == remaining - 1;
+            if last_doc < horizon {
+                if is_contiguous {
+                    insert_contiguous_range(mask, first_doc - min_doc, remaining);
+                } else {
+                    for &doc in &docs[self.cur..] {
+                        let delta = doc - min_doc;
+                        mask[(delta / 64) as usize].insert_mut(delta % 64);
+                    }
+                }
+                if docs.len() == COMPRESSION_BLOCK_SIZE {
+                    self.cur = 0;
+                    self.block_cursor.advance();
+                } else {
+                    self.cur = docs.len();
+                    return TERMINATED;
+                }
+            } else if is_contiguous {
+                let count = horizon - first_doc;
+                insert_contiguous_range(mask, first_doc - min_doc, count);
+                self.cur += count as usize;
+                return horizon;
+            } else {
+                for (offset, &doc) in docs[self.cur..].iter().enumerate() {
+                    if doc >= horizon {
+                        self.cur += offset;
+                        return doc;
+                    }
+                    let delta = doc - min_doc;
+                    mask[(delta / 64) as usize].insert_mut(delta % 64);
+                }
+                unreachable!("last_doc >= horizon guarantees the loop returns");
+            }
+        }
+    }
+}
+
+#[inline]
+fn insert_contiguous_range(mask: &mut [TinySet; BLOCK_NUM_TINYBITSETS], start: u32, len: u32) {
+    debug_assert!(len > 0 && start + len <= BLOCK_WINDOW);
+    let end = start + len;
+    let first_bucket = (start / 64) as usize;
+    let last_bucket = ((end - 1) / 64) as usize;
+    let first_bits = TinySet::range_greater_or_equal(start % 64);
+    let end_rem = end % 64;
+    let last_bits = if end_rem == 0 {
+        TinySet::full()
+    } else {
+        TinySet::range_lower(end_rem)
+    };
+    if first_bucket == last_bucket {
+        mask[first_bucket] = mask[first_bucket].union(first_bits.intersect(last_bits));
+    } else {
+        mask[first_bucket] = mask[first_bucket].union(first_bits);
+        for bucket in &mut mask[first_bucket + 1..last_bucket] {
+            *bucket = TinySet::full();
+        }
+        mask[last_bucket] = mask[last_bucket].union(last_bits);
+    }
 }
 
 impl HasLen for SegmentPostings {
@@ -452,5 +532,48 @@ mod tests {
         }
         assert_eq!(got, expected[100..]);
         assert_eq!(postings.doc(), TERMINATED);
+    }
+
+    #[test]
+    fn test_fill_bitset_block_contiguous_and_sparse() {
+        use common::TinySet;
+
+        use crate::docset::{BLOCK_NUM_TINYBITSETS, BLOCK_WINDOW};
+
+        // Mix dense contiguous runs (crossing 64- and 1024-doc boundaries), sparse gaps, and a
+        // partial tail block.
+        let mut expected: Vec<u32> = (10..1_200).collect();
+        expected.extend((1_200..2_600).step_by(3));
+        expected.extend(2_600..2_650);
+        expected.push(5_000);
+
+        for start_offset in [0u32, 1, 10, 63, 64, 127, 128, 1_023] {
+            let mut postings = SegmentPostings::create_from_docs(&expected);
+            let mut got = Vec::new();
+            let mut base = start_offset;
+            while base < TERMINATED {
+                let mut mask = [TinySet::empty(); BLOCK_NUM_TINYBITSETS];
+                let next = postings.fill_bitset_block(base, &mut mask);
+                for (bucket_idx, set) in mask.into_iter().enumerate() {
+                    for bit in set {
+                        got.push(base + bucket_idx as u32 * 64 + bit);
+                    }
+                }
+                assert_eq!(postings.doc(), next);
+                assert!(next == TERMINATED || next >= base + BLOCK_WINDOW);
+                base = next;
+            }
+            let exp_slice: Vec<u32> = expected
+                .iter()
+                .copied()
+                .filter(|&doc| doc >= start_offset)
+                .collect();
+            assert_eq!(got, exp_slice, "start_offset={start_offset}");
+        }
+
+        let mut empty = SegmentPostings::empty();
+        let mut mask = [TinySet::empty(); BLOCK_NUM_TINYBITSETS];
+        assert_eq!(empty.fill_bitset_block(0, &mut mask), TERMINATED);
+        assert!(mask.iter().all(|set| set.is_empty()));
     }
 }
