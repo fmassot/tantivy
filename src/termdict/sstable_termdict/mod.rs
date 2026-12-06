@@ -77,6 +77,49 @@ impl ValueReader for TermInfoValueReader {
         let consumed_len = len_before - data.len();
         Ok(consumed_len)
     }
+
+    fn skip(&self, mut data: &[u8]) -> io::Result<Option<usize>> {
+        const STOP_BIT: u8 = 0x80;
+        const STOP_BIT_MASK_U64: u64 = 0x8080_8080_8080_8080;
+
+        let len_before = data.len();
+        let num_els = VInt::deserialize_u64(&mut data)?;
+        if num_els == 0 {
+            return Ok(Some(len_before - data.len()));
+        }
+        // `postings_start`, `positions_start`, plus `(doc_freq, postings_len, positions_len)` per
+        // element. `common::VInt` sets the high bit (`0x80`) on the final byte of each integer.
+        let mut remaining = num_els
+            .checked_mul(3)
+            .and_then(|count| count.checked_add(2))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "term info block count overflow")
+            })?;
+        let mut pos = 0usize;
+        while pos + 8 <= data.len() {
+            let word = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+            let stop_count = (word & STOP_BIT_MASK_U64).count_ones() as u64;
+            if stop_count >= remaining {
+                break;
+            }
+            remaining -= stop_count;
+            pos += 8;
+        }
+        for &byte in &data[pos..] {
+            pos += 1;
+            if byte >= STOP_BIT {
+                remaining -= 1;
+                if remaining == 0 {
+                    let header_len = len_before - data.len();
+                    return Ok(Some(header_len + pos));
+                }
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated term info block",
+        ))
+    }
 }
 
 #[derive(Default)]
@@ -148,5 +191,73 @@ mod tests {
             }
         );
         assert_eq!(buffer.len(), num_bytes);
+        assert_eq!(term_info_reader.skip(&buffer[..]).unwrap(), Some(num_bytes));
+    }
+
+    #[test]
+    fn test_skip_terminfos_multibyte_and_eof() {
+        let mut writer = super::TermInfoValueWriter::default();
+        let mut pos_start = 100_000usize;
+        let mut post_start = 50_000usize;
+        for idx in 0..250u32 {
+            let post_len = (idx as usize) * 137 + 1;
+            let pos_len = (idx as usize) * 1021 + 3;
+            writer.write(&TermInfo {
+                doc_freq: idx * 500 + 1,
+                postings_range: post_start..post_start + post_len,
+                positions_range: pos_start..pos_start + pos_len,
+            });
+            post_start += post_len;
+            pos_start += pos_len;
+        }
+        let mut buffer = Vec::new();
+        writer.serialize_block(&mut buffer);
+        let expected_len = buffer.len();
+        buffer.extend_from_slice(b"trailing_key_bytes_0123456789");
+
+        let mut reader = TermInfoValueReader::default();
+        assert_eq!(reader.skip(&buffer).unwrap(), Some(expected_len));
+        assert_eq!(reader.load(&buffer).unwrap(), expected_len);
+
+        // Truncated block must fail with UnexpectedEof.
+        assert!(reader.skip(&buffer[..expected_len - 1]).is_err());
+
+        // Empty block.
+        let mut empty_buf = Vec::new();
+        super::TermInfoValueWriter::default().serialize_block(&mut empty_buf);
+        assert_eq!(reader.skip(&empty_buf).unwrap(), Some(empty_buf.len()));
+    }
+
+    #[test]
+    fn test_lazy_streamer_skips_unmatched_blocks_and_loads_matches() {
+        use common::OwnedBytes;
+
+        let mut builder = super::TermDictionaryBuilder::create(Vec::new()).unwrap();
+        let mut expected = Vec::new();
+        for idx in 0..4_000u32 {
+            let key = if idx == 15 || idx == 2_500 || idx == 3_999 {
+                format!("term_{idx:05}_tion")
+            } else {
+                format!("term_{idx:05}_xxxx")
+            };
+            let info = TermInfo {
+                doc_freq: idx + 1,
+                postings_range: (idx as usize * 10)..(idx as usize * 10 + 10),
+                positions_range: (idx as usize * 20)..(idx as usize * 20 + 20),
+            };
+            builder.insert(&key, &info).unwrap();
+            if key.ends_with("tion") {
+                expected.push((key.into_bytes(), info));
+            }
+        }
+        let bytes = builder.finish().unwrap();
+        let dict = super::TermDictionary::from_bytes(OwnedBytes::new(bytes)).unwrap();
+        let regex = tantivy_fst::Regex::new(".*tion").unwrap();
+        let mut stream = dict.search(regex).into_stream().unwrap();
+        let mut got = Vec::new();
+        while let Some((key, info)) = stream.next() {
+            got.push((key.to_vec(), info.clone()));
+        }
+        assert_eq!(got, expected);
     }
 }

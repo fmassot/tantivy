@@ -203,6 +203,8 @@ where
 pub struct DeltaReader<TValueReader> {
     common_prefix_len: usize,
     suffix_range: Range<usize>,
+    values_range: Range<usize>,
+    values_loaded: bool,
     value_reader: TValueReader,
     block_reader: BlockReader,
     idx: usize,
@@ -216,6 +218,8 @@ where TValueReader: value::ValueReader
             idx: 0,
             common_prefix_len: 0,
             suffix_range: 0..0,
+            values_range: 0..0,
+            values_loaded: true,
             value_reader: TValueReader::default(),
             block_reader: BlockReader::new(reader),
         }
@@ -228,6 +232,8 @@ where TValueReader: value::ValueReader
             idx: 0,
             common_prefix_len: 0,
             suffix_range: 0..0,
+            values_range: 0..0,
+            values_loaded: true,
             value_reader: TValueReader::default(),
             block_reader: BlockReader::from_multiple_blocks(reader),
         }
@@ -284,17 +290,59 @@ where TValueReader: value::ValueReader
     }
 
     pub fn advance(&mut self) -> io::Result<bool> {
+        self.advance_inner(false)
+    }
+
+    /// Like [`Self::advance`], but skips decoding a newly read block's values when `TValueReader`
+    /// supports [`value::ValueReader::skip`]. Callers must call [`Self::ensure_values_loaded`]
+    /// before reading [`Self::value`].
+    #[inline(always)]
+    pub(crate) fn advance_lazy(&mut self) -> io::Result<bool> {
+        self.advance_inner(true)
+    }
+
+    #[inline(always)]
+    fn advance_inner(&mut self, lazy_values: bool) -> io::Result<bool> {
         if self.block_reader.buffer().is_empty() {
             if !self.block_reader.read_block()? {
                 return Ok(false);
             }
-            let consumed_len = self.value_reader.load(self.block_reader.buffer())?;
+            let buf = self.block_reader.buffer();
+            let consumed_len = if lazy_values {
+                if let Some(skipped_len) = self.value_reader.skip(buf)? {
+                    self.values_range = 0..skipped_len;
+                    self.values_loaded = false;
+                    skipped_len
+                } else {
+                    let loaded_len = self.value_reader.load(buf)?;
+                    self.values_range = 0..loaded_len;
+                    self.values_loaded = true;
+                    loaded_len
+                }
+            } else {
+                let loaded_len = self.value_reader.load(buf)?;
+                self.values_range = 0..loaded_len;
+                self.values_loaded = true;
+                loaded_len
+            };
             self.block_reader.advance(consumed_len);
             self.idx = 0;
         } else {
             self.idx += 1;
         }
         Ok(self.read_delta_key())
+    }
+
+    /// Decodes the current block's values if they were skipped by [`Self::advance_lazy`].
+    #[inline(always)]
+    pub(crate) fn ensure_values_loaded(&mut self) -> io::Result<()> {
+        if !self.values_loaded {
+            let slice = self.block_reader.buffer_from_to(self.values_range.clone());
+            let loaded_len = self.value_reader.load(slice)?;
+            debug_assert_eq!(loaded_len, self.values_range.len());
+            self.values_loaded = true;
+        }
+        Ok(())
     }
 
     #[inline(always)]
@@ -314,6 +362,10 @@ where TValueReader: value::ValueReader
 
     #[inline(always)]
     pub fn value(&self) -> &TValueReader::Value {
+        debug_assert!(
+            self.values_loaded,
+            "ensure_values_loaded must be called before value() after advance_lazy()"
+        );
         self.value_reader.value(self.idx)
     }
 }
