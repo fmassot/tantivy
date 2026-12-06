@@ -19,6 +19,12 @@ pub struct SegmentPostings {
     pub(crate) block_cursor: BlockSegmentPostings,
     cur: usize,
     position_reader: Option<PositionReader>,
+    // Incremental prefix sum of `block_cursor.freqs()[..cached_freq_cur]` within the currently
+    // loaded block, keyed by `block_cursor.doc(0)` (strictly unique across non-empty blocks).
+    // Avoids O(block_len^2) re-summation when reading positions across dense matches.
+    cached_freq_block_first_doc: DocId,
+    cached_freq_cur: usize,
+    cached_freq_sum: u64,
 }
 
 impl SegmentPostings {
@@ -28,6 +34,9 @@ impl SegmentPostings {
             block_cursor: BlockSegmentPostings::empty(),
             cur: 0,
             position_reader: None,
+            cached_freq_block_first_doc: TERMINATED,
+            cached_freq_cur: 0,
+            cached_freq_sum: 0,
         }
     }
 
@@ -149,6 +158,9 @@ impl SegmentPostings {
             block_cursor: segment_block_postings,
             cur: 0, // cursor within the block
             position_reader,
+            cached_freq_block_first_doc: TERMINATED,
+            cached_freq_cur: 0,
+            cached_freq_sum: 0,
         }
     }
 }
@@ -233,15 +245,27 @@ impl Postings for SegmentPostings {
         let term_freq = self.term_freq();
         let prev_len = output.len();
         if let Some(position_reader) = self.position_reader.as_mut() {
-            debug_assert!(
-                !self.block_cursor.freqs().is_empty(),
-                "No positions available"
-            );
-            let read_offset = self.block_cursor.position_offset()
-                + (self.block_cursor.freqs()[..self.cur]
-                    .iter()
-                    .cloned()
-                    .sum::<u32>() as u64);
+            let freqs = self.block_cursor.freqs();
+            debug_assert!(!freqs.is_empty(), "No positions available");
+            let block_first_doc = self.block_cursor.doc(0);
+            if self.cached_freq_block_first_doc != block_first_doc
+                || self.cur < self.cached_freq_cur
+            {
+                self.cached_freq_block_first_doc = block_first_doc;
+                self.cached_freq_cur = 0;
+                self.cached_freq_sum = 0;
+            }
+            for &freq in &freqs[self.cached_freq_cur..self.cur] {
+                self.cached_freq_sum += freq as u64;
+            }
+            self.cached_freq_cur = self.cur;
+            let read_offset = self.block_cursor.position_offset() + self.cached_freq_sum;
+            if term_freq == 1 {
+                let mut delta = 0u32;
+                position_reader.read(read_offset, std::slice::from_mut(&mut delta));
+                output.push(offset + delta);
+                return;
+            }
             // TODO: instead of zeroing the output, we could use MaybeUninit or similar.
             output.resize(prev_len + term_freq as usize, 0u32);
             position_reader.read(read_offset, &mut output[prev_len..]);
@@ -294,5 +318,72 @@ mod tests {
         let all_deleted =
             AliveBitSet::for_test_from_deleted_docs(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], 12);
         assert_eq!(docs.doc_freq_given_deletes(&all_deleted), 0);
+    }
+
+    #[test]
+    fn test_positions_incremental_prefix_sum_across_blocks() -> crate::Result<()> {
+        use crate::schema::{IndexRecordOption, Schema, TEXT};
+        use crate::{Index, Term};
+
+        let mut schema_builder = Schema::builder();
+        let body = schema_builder.add_text_field("body", TEXT);
+        let schema = schema_builder.build();
+        let index = Index::create_in_ram(schema);
+        let mut writer = index.writer_for_tests()?;
+
+        // Span multiple 128-doc blocks with varying term frequencies (1, 2, 3).
+        let num_docs = 300usize;
+        let mut expected: Vec<Vec<u32>> = Vec::with_capacity(num_docs);
+        for doc_idx in 0..num_docs {
+            let mut tokens = Vec::new();
+            let mut positions = Vec::new();
+            let count = (doc_idx % 3) + 1;
+            for rep in 0..count {
+                let pos = (rep * 3 + (doc_idx % 2)) as u32;
+                while tokens.len() < pos as usize {
+                    tokens.push("pad");
+                }
+                tokens.push("hit");
+                positions.push(pos);
+            }
+            writer.add_document(doc!(body => tokens.join(" ")))?;
+            expected.push(positions);
+        }
+        writer.commit()?;
+
+        let reader = index.reader()?;
+        let searcher = reader.searcher();
+        let segment = searcher.segment_reader(0);
+        let inv_idx = segment.inverted_index(body)?;
+        let term = Term::from_field_text(body, "hit");
+
+        // Dense sequential traversal, calling `positions` twice on every 5th doc.
+        let mut postings = inv_idx
+            .read_postings(&term, IndexRecordOption::WithFreqsAndPositions)?
+            .unwrap();
+        let mut buf = Vec::new();
+        for (doc_idx, exp) in expected.iter().enumerate() {
+            assert_eq!(postings.doc(), doc_idx as u32);
+            postings.positions(&mut buf);
+            assert_eq!(&buf, exp);
+            if doc_idx % 5 == 0 {
+                postings.positions_with_offset(10, &mut buf);
+                let shifted: Vec<u32> = exp.iter().map(|pos| pos + 10).collect();
+                assert_eq!(buf, shifted);
+            }
+            postings.advance();
+        }
+        assert_eq!(postings.doc(), TERMINATED);
+
+        // Sparse seeks within and across blocks.
+        let mut postings = inv_idx
+            .read_postings(&term, IndexRecordOption::WithFreqsAndPositions)?
+            .unwrap();
+        for &target in &[0u32, 3, 127, 128, 130, 255, 256, 299] {
+            assert_eq!(postings.seek(target), target);
+            postings.positions(&mut buf);
+            assert_eq!(&buf, &expected[target as usize]);
+        }
+        Ok(())
     }
 }
