@@ -40,6 +40,17 @@ where
     if scorers.len() == 1 {
         return scorers.into_iter().next().unwrap(); // Safe unwrap.
     }
+    if scorers.iter().all(|scorer| scorer.is::<TermScorer>()) {
+        let term_scorers: Vec<TermScorer> = scorers
+            .into_iter()
+            .map(|scorer| *(scorer.downcast::<TermScorer>().map_err(|_| ()).unwrap()))
+            .collect();
+        return Box::new(Disjunction::new(
+            term_scorers,
+            score_combiner,
+            minimum_match_required,
+        ));
+    }
     Box::new(Disjunction::new(
         scorers,
         score_combiner,
