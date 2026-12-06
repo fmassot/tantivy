@@ -95,6 +95,8 @@ where W: io::Write
     // Only here to avoid allocations.
     stateless_buffer: Vec<u8>,
     block_len: usize,
+    #[cfg(feature = "zstd-compression")]
+    compressor: Option<Compressor<'static>>,
 }
 
 impl<W, TValueWriter> DeltaWriter<W, TValueWriter>
@@ -109,6 +111,8 @@ where
             value_writer: TValueWriter::default(),
             stateless_buffer: Vec::new(),
             block_len: BLOCK_LEN,
+            #[cfg(feature = "zstd-compression")]
+            compressor: None,
         }
     }
 
@@ -136,7 +140,11 @@ where
 
                 let max_len = zstd::zstd_safe::compress_bound(buffer.len());
                 self.block.reserve(max_len);
-                Compressor::new(3)?.compress_to_buffer(buffer, &mut self.block)?;
+                let compressor = match self.compressor.as_mut() {
+                    Some(compressor) => compressor,
+                    None => self.compressor.insert(Compressor::new(3)?),
+                };
+                compressor.compress_to_buffer(buffer, &mut self.block)?;
 
                 // verify compression had a positive impact
                 if self.block.len() < buffer.len() {
