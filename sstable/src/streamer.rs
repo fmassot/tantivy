@@ -323,8 +323,13 @@ where
     }
 
     #[inline(always)]
-    fn advance_delta_reader(&mut self) -> bool {
-        if !self.delta_reader.advance().unwrap() {
+    fn advance_delta_reader<const LAZY_VALUES: bool>(&mut self) -> bool {
+        let advanced = if LAZY_VALUES {
+            self.delta_reader.advance_lazy().unwrap()
+        } else {
+            self.delta_reader.advance().unwrap()
+        };
+        if !advanced {
             return false;
         }
         // An automaton prunes whole blocks, so the ordinal is not simply the previous one
@@ -348,7 +353,7 @@ where
     fn initialize(&mut self) -> bool {
         debug_assert!(!self.lower_bound_reached);
         let mut lower_bound_comparator = DeltaKeyComparator::new();
-        while self.advance_delta_reader() {
+        while self.advance_delta_reader::<true>() {
             let common_prefix_len = self.delta_reader.common_prefix_len();
             let suffix = self.delta_reader.suffix();
             let (lower_bound_key, inclusive) = match &self.lower_bound {
@@ -398,6 +403,7 @@ where
                 return false;
             }
             if self.automaton.is_match(self.states.last().unwrap()) {
+                self.delta_reader.ensure_values_loaded().unwrap();
                 return true;
             }
         }
@@ -417,7 +423,7 @@ where
     }
 
     fn advance_always_match<const NO_BOUND: bool>(&mut self) -> bool {
-        if !self.advance_delta_reader() {
+        if !self.advance_delta_reader::<false>() {
             return false;
         }
         self.reconstruct_key_and_check_upper_bound::<NO_BOUND>()
@@ -426,15 +432,19 @@ where
     fn advance_with_automaton<const NO_BOUND: bool>(&mut self) -> bool {
         // fast path, check if prefix always match and we can skip Vec<state> management
         if let Some(always_match_at) = self.always_match_at.take() {
-            if !self.advance_delta_reader() {
+            if !self.advance_delta_reader::<true>() {
                 return false;
             }
             let common_prefix_len = self.delta_reader.common_prefix_len();
             if always_match_at <= common_prefix_len {
                 self.always_match_at = Some(always_match_at);
-                return self.reconstruct_key_and_check_upper_bound::<NO_BOUND>();
+                if self.reconstruct_key_and_check_upper_bound::<NO_BOUND>() {
+                    self.delta_reader.ensure_values_loaded().unwrap();
+                    return true;
+                }
+                return false;
             }
-        } else if !self.advance_delta_reader() {
+        } else if !self.advance_delta_reader::<true>() {
             return false;
         }
 
@@ -465,9 +475,10 @@ where
                 return false;
             }
             if matches {
+                self.delta_reader.ensure_values_loaded().unwrap();
                 return true;
             }
-            if !self.advance_delta_reader() {
+            if !self.advance_delta_reader::<true>() {
                 return false;
             }
         }

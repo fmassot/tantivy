@@ -25,6 +25,14 @@ pub trait ValueReader: Default {
     ///
     /// Returns the number of bytes that were read.
     fn load(&mut self, data: &[u8]) -> io::Result<usize>;
+
+    /// Optionally skips a serialized value block without decoding it, returning the byte length
+    /// that [`Self::load`] would consume.
+    ///
+    /// Returns `Ok(None)` by default, instructing callers to fall back to [`Self::load`].
+    fn skip(&self, _data: &[u8]) -> io::Result<Option<usize>> {
+        Ok(None)
+    }
 }
 
 /// `ValueWriter` is a trait to make it possible to write blocks
