@@ -104,7 +104,23 @@ impl PositionReader {
     /// Fills a buffer with the positions `[offset..offset+output.len())` integers.
     ///
     /// This function is optimized to be called with increasing values of `offset`.
-    pub fn read(&mut self, mut offset: u64, mut output: &mut [u32]) {
+    #[inline]
+    pub fn read(&mut self, offset: u64, output: &mut [u32]) {
+        // Invariant: once loaded, `anchor_offset <= block_offset < i64::MAX as u64`.
+        // When unloaded (initial state or after `reset`), `block_offset == i64::MAX as u64`.
+        let delta = offset.wrapping_sub(self.block_offset);
+        if delta < COMPRESSION_BLOCK_SIZE as u64
+            && output.len() <= COMPRESSION_BLOCK_SIZE - delta as usize
+        {
+            let start = delta as usize;
+            output.copy_from_slice(&self.block_decoder.output_array()[start..][..output.len()]);
+            return;
+        }
+        self.read_slow(offset, output);
+    }
+
+    #[inline(never)]
+    fn read_slow(&mut self, mut offset: u64, mut output: &mut [u32]) {
         if offset < self.anchor_offset {
             self.reset();
         }
@@ -112,15 +128,18 @@ impl PositionReader {
         if !(0..128).contains(&delta_to_block_offset) {
             // The first position is not within the first block.
             // (Note that it could be before or after)
-            // We need to possibly skip a few blocks, and decompress the first relevant  block.
+            // We need to possibly skip a few blocks, and decompress the first relevant block.
             let delta_to_anchor_offset = offset - self.anchor_offset;
             let num_blocks_to_skip =
                 (delta_to_anchor_offset / (COMPRESSION_BLOCK_SIZE as u64)) as usize;
-            self.advance_num_blocks(num_blocks_to_skip);
+            if num_blocks_to_skip > 0 {
+                self.advance_num_blocks(num_blocks_to_skip);
+            }
             self.load_block(0);
-        } else {
+        } else if self.block_offset != self.anchor_offset {
             // The request offset is within the loaded block.
-            // We still need to advance anchor_offset to our current block.
+            // We still need to advance anchor_offset to our current block before reading
+            // subsequent blocks relative to anchor_offset.
             let num_blocks_to_skip =
                 ((self.block_offset - self.anchor_offset) / COMPRESSION_BLOCK_SIZE as u64) as usize;
             self.advance_num_blocks(num_blocks_to_skip);
@@ -145,5 +164,54 @@ impl PositionReader {
             offset += remaining_in_block as u64;
             self.load_block(i);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use common::OwnedBytes;
+
+    use super::PositionReader;
+    use crate::positions::PositionSerializer;
+
+    #[test]
+    fn test_position_reader_fast_path_and_cross_block_anchor() {
+        let total = 400usize;
+        let expected: Vec<u32> = (0..total as u32).map(|idx| idx * 7 + 3).collect();
+        let mut raw = Vec::new();
+        {
+            let mut serializer = PositionSerializer::new(&mut raw);
+            serializer.write_positions_delta(&expected);
+            serializer.close_term().unwrap();
+        }
+        let mut reader = PositionReader::open(OwnedBytes::new(raw)).unwrap();
+        let mut buf = vec![0u32; 16];
+
+        // Load block 0 and spill into block 1 so `block_offset (128) > anchor_offset (0)`.
+        reader.read(120, &mut buf[..16]);
+        assert_eq!(&buf[..16], &expected[120..136]);
+
+        // In-block fast path in block 1 while anchor is still at 0.
+        let mut single = [0u32; 1];
+        for pos in [128u64, 150, 255] {
+            reader.read(pos, &mut single);
+            assert_eq!(single[0], expected[pos as usize]);
+        }
+
+        // Backward read inside anchor (block 0) without triggering full reset.
+        reader.read(42, &mut single);
+        assert_eq!(single[0], expected[42]);
+
+        // Spill from block 0 -> 1 -> 2, then spill from block 2 -> tail vint block.
+        let mut wide = vec![0u32; 140];
+        reader.read(120, &mut wide);
+        assert_eq!(&wide, &expected[120..260]);
+
+        reader.read(375, &mut buf[..15]);
+        assert_eq!(&buf[..15], &expected[375..390]);
+
+        // Backward read before anchor triggers reset.
+        reader.read(5, &mut single);
+        assert_eq!(single[0], expected[5]);
     }
 }
