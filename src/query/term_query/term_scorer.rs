@@ -1,4 +1,4 @@
-use crate::docset::DocSet;
+use crate::docset::{DocSet, COLLECT_BLOCK_BUFFER_LEN};
 use crate::fieldnorm::FieldNormReader;
 use crate::postings::{BlockSegmentPostings, FreqReadingOption, Postings, SegmentPostings};
 use crate::query::bm25::Bm25Weight;
@@ -122,6 +122,11 @@ impl DocSet for TermScorer {
     fn seek(&mut self, target: DocId) -> DocId {
         debug_assert!(target >= self.doc());
         self.postings.seek(target)
+    }
+
+    #[inline]
+    fn fill_buffer(&mut self, buffer: &mut [DocId; COLLECT_BLOCK_BUFFER_LEN]) -> usize {
+        self.postings.fill_buffer(buffer)
     }
 
     #[inline]

@@ -2,7 +2,7 @@ use common::HasLen;
 #[cfg(test)]
 use common::OwnedBytes;
 
-use crate::docset::DocSet;
+use crate::docset::{DocSet, COLLECT_BLOCK_BUFFER_LEN};
 use crate::fastfield::AliveBitSet;
 use crate::positions::PositionReader;
 use crate::postings::compression::COMPRESSION_BLOCK_SIZE;
@@ -202,6 +202,31 @@ impl DocSet for SegmentPostings {
         doc
     }
 
+    #[inline]
+    fn fill_buffer(&mut self, buffer: &mut [DocId; COLLECT_BLOCK_BUFFER_LEN]) -> usize {
+        let mut filled = 0;
+        while filled < COLLECT_BLOCK_BUFFER_LEN {
+            let docs = self.block_cursor.docs();
+            if self.cur >= docs.len() {
+                break;
+            }
+            let available = docs.len() - self.cur;
+            let to_copy = available.min(COLLECT_BLOCK_BUFFER_LEN - filled);
+            buffer[filled..filled + to_copy].copy_from_slice(&docs[self.cur..self.cur + to_copy]);
+            filled += to_copy;
+            self.cur += to_copy;
+            if self.cur == COMPRESSION_BLOCK_SIZE {
+                self.cur = 0;
+                self.block_cursor.advance();
+            } else if self.cur == docs.len() {
+                // An incomplete block is always the final block; `output[self.cur]` is padded with
+                // `TERMINATED`, matching `advance()`'s final cursor position.
+                break;
+            }
+        }
+        filled
+    }
+
     /// Return the current document's `DocId`.
     #[inline]
     fn doc(&self) -> DocId {
@@ -385,5 +410,47 @@ mod tests {
             assert_eq!(&buf, &expected[target as usize]);
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_fill_buffer_boundaries_and_after_seek() {
+        use crate::docset::COLLECT_BLOCK_BUFFER_LEN;
+
+        for len in [0usize, 1, 63, 64, 65, 127, 128, 129, 255, 256, 300] {
+            let expected: Vec<u32> = (0..len as u32).map(|idx| idx * 3 + 1).collect();
+            let mut postings = if len == 0 {
+                SegmentPostings::empty()
+            } else {
+                SegmentPostings::create_from_docs(&expected)
+            };
+            let mut got = Vec::new();
+            let mut buf = [0u32; COLLECT_BLOCK_BUFFER_LEN];
+            loop {
+                let count = postings.fill_buffer(&mut buf);
+                if count == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..count]);
+            }
+            assert_eq!(got, expected, "failed for len={len}");
+            assert_eq!(postings.doc(), TERMINATED, "not terminated for len={len}");
+            assert_eq!(postings.fill_buffer(&mut buf), 0);
+        }
+
+        // Unaligned fill_buffer after seeking into the middle of a block and crossing block end.
+        let expected: Vec<u32> = (0..260u32).map(|idx| idx * 2).collect();
+        let mut postings = SegmentPostings::create_from_docs(&expected);
+        assert_eq!(postings.seek(200), 200);
+        let mut got = Vec::new();
+        let mut buf = [0u32; COLLECT_BLOCK_BUFFER_LEN];
+        loop {
+            let count = postings.fill_buffer(&mut buf);
+            if count == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..count]);
+        }
+        assert_eq!(got, expected[100..]);
+        assert_eq!(postings.doc(), TERMINATED);
     }
 }
