@@ -117,6 +117,50 @@ pub struct DateHistogramAggregationReq {
 }
 
 impl DateHistogramAggregationReq {
+    /// Returns `true` if `SegmentHistogramCollector` may unpack individual document values from
+    /// `block_id` of `meta` (i.e. `block_id` straddles a bucket or `hard_bounds` boundary), and
+    /// `false` if `block_id` is resolved strictly from block metadata.
+    pub fn block_needs_per_doc_values(
+        &self,
+        meta: &columnar::BlockwiseLinearColumnMeta,
+        block_id: usize,
+    ) -> crate::Result<bool> {
+        let mut req = self.to_histogram_req()?;
+        let column_type = meta.column_type();
+        if column_type == columnar::ColumnType::DateTime {
+            req.normalize_date_time();
+        }
+        let bounds = match req.hard_bounds {
+            Some(req_bound) => {
+                let col_min = f64_from_fastfield_u64(meta.min_value(), column_type);
+                let col_max = f64_from_fastfield_u64(meta.max_value(), column_type);
+                if col_min >= req_bound.min && col_max <= req_bound.max {
+                    HistogramBounds {
+                        min: f64::MIN,
+                        max: f64::MAX,
+                    }
+                } else {
+                    req_bound
+                }
+            }
+            None => HistogramBounds {
+                min: f64::MIN,
+                max: f64::MAX,
+            },
+        };
+        let offset = req.offset.unwrap_or(0.0);
+        Ok(matches!(
+            super::histogram::classify_histogram_block_bounds(
+                meta.block_value_bounds(block_id),
+                column_type,
+                bounds,
+                req.interval,
+                offset,
+            ),
+            super::histogram::BlockBucketClass::NeedsPerDocValues
+        ))
+    }
+
     pub(crate) fn to_histogram_req(&self) -> crate::Result<HistogramAggregation> {
         self.validate()?;
         Ok(HistogramAggregation {
