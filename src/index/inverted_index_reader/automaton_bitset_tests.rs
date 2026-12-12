@@ -138,3 +138,62 @@ fn streams_matching_lists_across_decode_batches() -> crate::Result<()> {
     assert!(bitset.contains(0) && bitset.contains(2));
     Ok(())
 }
+
+#[test]
+fn merges_contiguous_candidate_blocks_and_pipelines_multi_batch_dictionary() -> crate::Result<()> {
+    let mut schema = Schema::builder();
+    let field = schema.add_text_field("field", STRING);
+    let index = Index::create_in_ram(schema.build());
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 64_000_000)?;
+    // Populate enough distinct terms to span multiple 512 KiB merged SSTable dictionary batches
+    // as well as pruned gaps in between.
+    let mut doc_a = TantivyDocument::default();
+    let mut doc_b = TantivyDocument::default();
+    let mut doc_c = TantivyDocument::default();
+    for i in 0..35_000u64 {
+        let noise = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        doc_a.add_text(field, format!("alpha_{i:06}_{noise:016x}_termdict_match"));
+        doc_b.add_text(field, format!("middle_{i:06}_{noise:016x}_unmatched_gap"));
+        doc_c.add_text(field, format!("omega_{i:06}_{noise:016x}_termdict_match"));
+    }
+    writer.add_document(doc_a)?;
+    writer.add_document(doc_b)?;
+    writer.add_document(doc_c)?;
+    writer.commit()?;
+
+    let searcher = index.reader()?.searcher();
+    assert_eq!(searcher.segment_readers().len(), 1);
+    let segment_reader = searcher.segment_reader(0);
+    let reader = segment_reader.inverted_index(field)?;
+
+    let match_all = Regex::new(".*_termdict_match").unwrap();
+    let (all_ranges, all_ordinals) = reader.termdict.candidate_block_ranges(&match_all);
+    assert_eq!(all_ranges.len(), all_ordinals.len());
+    // Leading wildcard visits every SSTable block; merging contiguous ~4 KiB blocks into <= 512 KiB
+    // slices collapses hundreds of blocks down to a handful of multi-block ranges.
+    assert!(
+        all_ranges.len() >= 2 && all_ranges.len() <= 16,
+        "unexpected merged range count: {}",
+        all_ranges.len()
+    );
+
+    let gapped = Regex::new("(alpha|omega)_.*").unwrap();
+    let (gapped_ranges, gapped_ordinals) = reader.termdict.candidate_block_ranges(&gapped);
+    assert_eq!(gapped_ranges.len(), gapped_ordinals.len());
+    // Must leave a non-contiguous gap over the pruned `middle_*` blocks.
+    assert!(gapped_ranges
+        .windows(2)
+        .any(|pair| pair[0].end < pair[1].start));
+
+    let executor = Executor::multi_thread(2, "pipelined-bitset-test-")?;
+    for pattern in [".*_termdict_match", "(alpha|omega)_.*"] {
+        let bitset = futures::executor::block_on(reader.create_bitset_for_automaton(
+            Regex::new(pattern).unwrap(),
+            segment_reader.max_doc(),
+            |task| run_on(&executor, task),
+        ))?;
+        assert_eq!(bitset.len(), 2);
+        assert!(bitset.contains(0) && !bitset.contains(1) && bitset.contains(2));
+    }
+    Ok(())
+}

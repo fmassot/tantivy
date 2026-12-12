@@ -1,4 +1,4 @@
-use std::io::{self, Read};
+use std::io;
 use std::ops::Range;
 
 use common::OwnedBytes;
@@ -17,6 +17,10 @@ pub struct BlockReader {
     /// the ordinal of its first term; consecutive blocks merged into one slice stay
     /// contiguous, so counting within a slice remains correct.
     pending_first_ordinal: Option<u64>,
+    /// Lazily initialized ZSTD context reused across all compressed blocks read by this reader
+    /// so scanning thousands of ~4 KiB blocks does not allocate and free a `ZSTD_DCtx` per block.
+    #[cfg(feature = "zstd-compression")]
+    decompressor: Option<Decompressor<'static>>,
 }
 
 impl BlockReader {
@@ -27,6 +31,8 @@ impl BlockReader {
             next_readers: Vec::new().into_iter(),
             offset: 0,
             pending_first_ordinal: None,
+            #[cfg(feature = "zstd-compression")]
+            decompressor: None,
         }
     }
 
@@ -43,6 +49,8 @@ impl BlockReader {
             next_readers,
             offset: 0,
             pending_first_ordinal: Some(first_ordinal),
+            #[cfg(feature = "zstd-compression")]
+            decompressor: None,
         }
     }
 
@@ -110,7 +118,11 @@ impl BlockReader {
                     let required_capacity =
                         Decompressor::upper_bound(&self.reader[..block_len]).unwrap_or(1024 * 1024);
                     self.buffer.reserve(required_capacity);
-                    Decompressor::new()?
+                    let decompressor = match &mut self.decompressor {
+                        Some(decompressor) => decompressor,
+                        None => self.decompressor.insert(Decompressor::new()?),
+                    };
+                    decompressor
                         .decompress_to_buffer(&self.reader[..block_len], &mut self.buffer)?;
 
                     self.reader.advance(block_len);
@@ -123,8 +135,8 @@ impl BlockReader {
                     ));
                 }
             } else {
-                self.buffer.resize(block_len, 0u8);
-                self.reader.read_exact(&mut self.buffer[..])?;
+                self.buffer.extend_from_slice(&self.reader[..block_len]);
+                self.reader.advance(block_len);
             }
 
             return Ok(true);
