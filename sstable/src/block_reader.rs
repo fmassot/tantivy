@@ -50,10 +50,12 @@ impl BlockReader {
     ///
     /// Returns `Some` exactly once per slice, on the first term read from it, so a caller can
     /// reset its ordinal counter instead of incrementing across the gap left by pruned blocks.
+    #[inline(always)]
     pub fn take_first_ordinal(&mut self) -> Option<u64> {
         self.pending_first_ordinal.take()
     }
 
+    #[inline(always)]
     pub fn deserialize_u64(&mut self) -> u64 {
         let (num_bytes, val) = super::vint::deserialize_read(self.buffer());
         self.advance(num_bytes);
@@ -139,6 +141,11 @@ impl BlockReader {
     #[inline(always)]
     pub fn advance(&mut self, num_bytes: usize) {
         self.offset += num_bytes;
+    }
+
+    #[inline(always)]
+    pub(crate) fn skip_block_remainder(&mut self) {
+        self.offset = self.buffer.len();
     }
 
     #[inline(always)]

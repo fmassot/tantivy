@@ -200,12 +200,58 @@ where
     }
 }
 
+/// Small byte-disjunction pre-filter (`1..=3` bytes) required by an automaton.
+///
+/// Contract: when supplied to [`DeltaReader`] / [`crate::StreamerBuilder`], every key accepted by
+/// the automaton must contain at least one byte from this set. Because each SSTable block resets
+/// `common_prefix_len` to `0` at its first entry, every byte of every reconstructed key in a block
+/// appears verbatim in that block's delta-encoded key region; blocks whose key region contains
+/// none of these bytes are guaranteed to have zero matches and can be skipped in full.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequiredBytes {
+    One(u8),
+    Two(u8, u8),
+    Three(u8, u8, u8),
+}
+
+impl RequiredBytes {
+    pub fn from_slice(bytes: &[u8]) -> Option<Self> {
+        match *bytes {
+            [b0] => Some(Self::One(b0)),
+            [b0, b1] => Some(Self::Two(b0, b1)),
+            [b0, b1, b2] => Some(Self::Three(b0, b1, b2)),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub fn matches_slice(self, haystack: &[u8]) -> bool {
+        match self {
+            Self::One(b0) => haystack.contains(&b0),
+            Self::Two(b0, b1) => haystack.contains(&b0) || haystack.contains(&b1),
+            Self::Three(b0, b1, b2) => {
+                haystack.contains(&b0) || haystack.contains(&b1) || haystack.contains(&b2)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OrdinalJump {
+    /// Advance the caller's previous `term_ord` by `1 + skipped_terms`.
+    Relative(u64),
+    /// Jump directly to `first_ordinal`.
+    Absolute(u64),
+}
+
 pub struct DeltaReader<TValueReader> {
     common_prefix_len: usize,
     suffix_range: Range<usize>,
     value_reader: TValueReader,
     block_reader: BlockReader,
     idx: usize,
+    required_bytes: Option<RequiredBytes>,
+    pending_jump: OrdinalJump,
 }
 
 impl<TValueReader> DeltaReader<TValueReader>
@@ -218,6 +264,8 @@ where TValueReader: value::ValueReader
             suffix_range: 0..0,
             value_reader: TValueReader::default(),
             block_reader: BlockReader::new(reader),
+            required_bytes: None,
+            pending_jump: OrdinalJump::Relative(0),
         }
     }
 
@@ -230,48 +278,68 @@ where TValueReader: value::ValueReader
             suffix_range: 0..0,
             value_reader: TValueReader::default(),
             block_reader: BlockReader::from_multiple_blocks(reader),
+            required_bytes: None,
+            pending_jump: OrdinalJump::Relative(0),
         }
+    }
+
+    pub(crate) fn with_required_bytes(mut self, required_bytes: Option<RequiredBytes>) -> Self {
+        self.required_bytes = required_bytes;
+        self
     }
 
     /// The first term ordinal of the slice just moved to, returned once per slice.
     ///
     /// A caller tracking term ordinals must consult this after every [`DeltaReader::advance`]:
     /// when an automaton has pruned blocks the ordinal jumps, and only the slice knows where to.
+    #[inline(always)]
     pub fn take_first_ordinal(&mut self) -> Option<u64> {
-        self.block_reader.take_first_ordinal()
+        match std::mem::replace(&mut self.pending_jump, OrdinalJump::Relative(0)) {
+            OrdinalJump::Absolute(first_ordinal) => Some(first_ordinal),
+            OrdinalJump::Relative(_) => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn take_ordinal_jump(&mut self) -> OrdinalJump {
+        std::mem::replace(&mut self.pending_jump, OrdinalJump::Relative(0))
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_first_in_block(&self) -> bool {
+        self.idx == 0
     }
 
     pub fn empty() -> Self {
         DeltaReader::new(OwnedBytes::empty())
     }
 
+    #[inline(always)]
     fn deserialize_vint(&mut self) -> u64 {
         self.block_reader.deserialize_u64()
     }
 
+    #[inline(always)]
     fn read_keep_add(&mut self) -> Option<(usize, usize)> {
-        let b = {
-            let buf = &self.block_reader.buffer();
-            if buf.is_empty() {
-                return None;
-            }
-            buf[0]
-        };
+        let first_byte = *self.block_reader.buffer().first()?;
         self.block_reader.advance(1);
-        match b {
-            VINT_MODE => {
-                let keep = self.deserialize_vint() as usize;
-                let add = self.deserialize_vint() as usize;
-                Some((keep, add))
-            }
-            b => {
-                let keep = (b & 0b1111) as usize;
-                let add = (b >> 4) as usize;
-                Some((keep, add))
-            }
+        if first_byte != VINT_MODE {
+            let keep = (first_byte & 0b1111) as usize;
+            let add = (first_byte >> 4) as usize;
+            Some((keep, add))
+        } else {
+            Some(self.read_keep_add_vint())
         }
     }
 
+    #[inline(never)]
+    fn read_keep_add_vint(&mut self) -> (usize, usize) {
+        let keep = self.deserialize_vint() as usize;
+        let add = self.deserialize_vint() as usize;
+        (keep, add)
+    }
+
+    #[inline(always)]
     fn read_delta_key(&mut self) -> bool {
         let Some((keep, add)) = self.read_keep_add() else {
             return false;
@@ -283,18 +351,42 @@ where TValueReader: value::ValueReader
         true
     }
 
+    #[inline(always)]
     pub fn advance(&mut self) -> io::Result<bool> {
         if self.block_reader.buffer().is_empty() {
+            return self.advance_new_block();
+        }
+        self.idx += 1;
+        Ok(self.read_delta_key())
+    }
+
+    #[inline(never)]
+    fn advance_new_block(&mut self) -> io::Result<bool> {
+        let mut jump = OrdinalJump::Relative(0);
+        loop {
             if !self.block_reader.read_block()? {
                 return Ok(false);
             }
+            if let Some(first_ordinal) = self.block_reader.take_first_ordinal() {
+                jump = OrdinalJump::Absolute(first_ordinal);
+            }
             let consumed_len = self.value_reader.load(self.block_reader.buffer())?;
             self.block_reader.advance(consumed_len);
+            if let (Some(required_bytes), Some(block_len)) =
+                (self.required_bytes, self.value_reader.block_len())
+                && !required_bytes.matches_slice(self.block_reader.buffer())
+            {
+                match &mut jump {
+                    OrdinalJump::Relative(skipped) => *skipped += block_len as u64,
+                    OrdinalJump::Absolute(ordinal) => *ordinal += block_len as u64,
+                }
+                self.block_reader.skip_block_remainder();
+                continue;
+            }
+            self.pending_jump = jump;
             self.idx = 0;
-        } else {
-            self.idx += 1;
+            return Ok(self.read_delta_key());
         }
-        Ok(self.read_delta_key())
     }
 
     #[inline(always)]
