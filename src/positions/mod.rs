@@ -233,4 +233,32 @@ pub(crate) mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn test_position_append_cumulative_across_blocks() -> crate::Result<()> {
+        let position_deltas: Vec<u32> = (1..=410).map(|idx| (idx % 7) + 1).collect();
+        let positions_data = create_positions_data(&position_deltas)?;
+        let mut position_reader = PositionReader::open(positions_data)?;
+        let mut output = vec![999u32];
+
+        for &(start, count, base) in &[
+            (0usize, 5usize, 10u32),
+            (5, 1, 3),
+            (120, 20, 7),
+            (140, 150, 0),
+            (290, 120, 4),
+            (12, 8, 2),
+        ] {
+            output.truncate(1);
+            position_reader.append_cumulative(start as u64, count, base, &mut output);
+            let mut expected = vec![999u32];
+            let mut cumulative = base;
+            for &delta in &position_deltas[start..start + count] {
+                cumulative += delta;
+                expected.push(cumulative);
+            }
+            assert_eq!(output, expected);
+        }
+        Ok(())
+    }
 }
