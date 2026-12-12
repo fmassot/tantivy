@@ -375,6 +375,19 @@ impl ReadOnlyBitSet {
             .sum()
     }
 
+    /// Returns the 64-bit [`TinySet`] for `bucket` (`[bucket * 64, (bucket + 1) * 64)`), or
+    /// [`TinySet::EMPTY`] when `bucket` lies beyond the serialized words.
+    #[inline]
+    pub fn tinyset(&self, bucket: u32) -> TinySet {
+        self.data
+            .as_chunks::<8>()
+            .0
+            .get(bucket as usize)
+            .copied()
+            .map(TinySet::deserialize)
+            .unwrap_or(TinySet::EMPTY)
+    }
+
     /// Iterate the tinyset on the fly from serialized data.
     #[inline]
     fn iter_tinysets(&self) -> impl Iterator<Item = TinySet> + '_ {

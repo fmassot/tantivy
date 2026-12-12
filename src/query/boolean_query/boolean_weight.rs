@@ -4,6 +4,7 @@ use super::occur_weights::OccurWeights;
 use crate::docset::{SeekDangerResult, COLLECT_BLOCK_BUFFER_LEN};
 use crate::index::SegmentReader;
 use crate::postings::FreqReadingOption;
+use crate::query::bitset_disjunction::BitsetDisjunction;
 use crate::query::disjunction::Disjunction;
 use crate::query::explanation::does_not_match;
 use crate::query::score_combiner::{DoNothingCombiner, ScoreCombiner};
@@ -39,6 +40,19 @@ where
     debug_assert!(minimum_match_required > 1);
     if scorers.len() == 1 {
         return scorers.into_iter().next().unwrap(); // Safe unwrap.
+    }
+    if TScoreCombiner::IGNORES_SCORE {
+        if scorers.iter().all(|scorer| scorer.is::<TermScorer>()) {
+            let term_scorers: Vec<TermScorer> = scorers
+                .into_iter()
+                .map(|scorer| *(scorer.downcast::<TermScorer>().map_err(|_| ()).unwrap()))
+                .collect();
+            return Box::new(BitsetDisjunction::build(
+                term_scorers,
+                minimum_match_required,
+            ));
+        }
+        return Box::new(BitsetDisjunction::build(scorers, minimum_match_required));
     }
     Box::new(Disjunction::new(
         scorers,

@@ -1,6 +1,7 @@
 mod all_query;
 mod automaton_weight;
 mod bitset;
+pub(crate) mod bitset_disjunction;
 mod bm25;
 mod boolean_query;
 mod boost_query;
