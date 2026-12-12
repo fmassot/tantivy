@@ -25,6 +25,12 @@ pub trait ValueReader: Default {
     ///
     /// Returns the number of bytes that were read.
     fn load(&mut self, data: &[u8]) -> io::Result<usize>;
+
+    /// Returns the number of entries in the currently loaded block if known without scanning keys.
+    #[inline(always)]
+    fn block_len(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// `ValueWriter` is a trait to make it possible to write blocks

@@ -514,6 +514,25 @@ impl InvertedIndexReader {
     >(
         &self,
         automaton: A,
+        executor: E,
+    ) -> io::Result<bool>
+    where
+        A::State: Clone,
+    {
+        self.warm_postings_automaton_with_required_bytes(automaton, None, executor)
+            .await
+    }
+
+    /// Same as [`Self::warm_postings_automaton`], with an optional [`sstable::RequiredBytes`]
+    /// SSTable block pre-filter.
+    pub async fn warm_postings_automaton_with_required_bytes<
+        A: Automaton + Clone + Send + 'static,
+        E: FnOnce(Box<dyn FnOnce() -> io::Result<()> + Send>) -> F,
+        F: std::future::Future<Output = io::Result<()>>,
+    >(
+        &self,
+        automaton: A,
+        required_bytes: Option<sstable::RequiredBytes>,
         // with_positions: bool, at the moment we have no use for it, and supporting it would add
         // complexity to the coalesce
         executor: E,
@@ -538,7 +557,11 @@ impl InvertedIndexReader {
             // We build things from this closure otherwise we get into lifetime issues that can only
             // be solved with self referential strucs. Returning an io::Result from here is a bit
             // more leaky abstraction-wise, but a lot better than the alternative
-            let mut stream = termdict.search(automaton).without_keys().into_stream()?;
+            let mut stream = termdict
+                .search(automaton)
+                .without_keys()
+                .with_required_bytes(required_bytes)
+                .into_stream()?;
 
             let posting_ranges = std::iter::from_fn(move || {
                 stream
@@ -581,6 +604,26 @@ impl InvertedIndexReader {
         E: Fn(Box<dyn FnOnce() -> io::Result<()> + Send>) -> F,
         F: std::future::Future<Output = io::Result<()>>,
     {
+        self.create_bitset_for_automaton_with_required_bytes(automaton, None, max_doc, executor)
+            .await
+    }
+
+    /// Same as [`Self::create_bitset_for_automaton`], with an optional [`sstable::RequiredBytes`]
+    /// SSTable block pre-filter to skip blocks whose delta-encoded key region cannot contain any
+    /// matching term.
+    pub async fn create_bitset_for_automaton_with_required_bytes<A, E, F>(
+        &self,
+        automaton: A,
+        required_bytes: Option<sstable::RequiredBytes>,
+        max_doc: u32,
+        executor: E,
+    ) -> io::Result<BitSet>
+    where
+        A: Automaton + Send + 'static,
+        A::State: Clone + Send + 'static,
+        E: Fn(Box<dyn FnOnce() -> io::Result<()> + Send>) -> F,
+        F: std::future::Future<Output = io::Result<()>>,
+    {
         const TARGET_BYTES_PER_CPU_TASK: usize = 1024 * 1024;
         let executor = &CallbackExecutor(executor);
         let termdict = self.termdict.clone();
@@ -600,6 +643,7 @@ impl InvertedIndexReader {
                 .termdict
                 .search(automaton)
                 .without_keys()
+                .with_required_bytes(required_bytes)
                 .into_stream_from_delta_reader(sstable::DeltaReader::from_multiple_blocks(batch))?;
             executor
                 .spawn_blocking(move || {

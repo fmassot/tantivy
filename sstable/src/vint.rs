@@ -20,7 +20,7 @@ pub fn serialize_into_vec(val: u64, buffer: &mut Vec<u8>) {
     buffer.extend_from_slice(&buf[..num_bytes]);
 }
 
-// super slow but we don't care
+#[inline(always)]
 pub fn deserialize_read(buf: &[u8]) -> (usize, u64) {
     let mut result = 0u64;
     let mut shift = 0u64;

@@ -29,6 +29,11 @@ impl ValueReader for U64MonotonicValueReader {
         }
         Ok(original_num_bytes - data.len())
     }
+
+    #[inline(always)]
+    fn block_len(&self) -> Option<usize> {
+        Some(self.vals.len())
+    }
 }
 
 #[derive(Default)]
