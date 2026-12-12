@@ -27,8 +27,9 @@ mod monotonic_column;
 pub(crate) use merge::MergedColumnValues;
 pub use stats::ColumnStats;
 pub use u64_based::{
-    ALL_U64_CODEC_TYPES, CodecType, load_u64_based_column_values,
-    serialize_and_load_u64_based_column_values, serialize_u64_based_column_values,
+    ALL_U64_CODEC_TYPES, BLOCKWISE_LINEAR_BLOCK_SIZE, BlockwiseLinearCodec, BlockwiseLinearReader,
+    CodecType, load_u64_based_column_values, serialize_and_load_u64_based_column_values,
+    serialize_u64_based_column_values,
 };
 pub use u128_based::{
     CompactHit, CompactSpaceU64Accessor, open_u128_as_compact_u64, open_u128_mapped,
@@ -180,6 +181,20 @@ pub trait ColumnValues<T: PartialOrd = u64>: Send + Sync + DowncastSync {
     /// ∃i < self.num_vals(), self.get_val(i) == self.max_value()
     fn max_value(&self) -> T;
 
+    /// Fixed block size in elements if this column exposes [`Self::block_value_bounds`].
+    #[inline]
+    fn block_len(&self) -> Option<u32> {
+        None
+    }
+
+    /// Sound `(min_value, max_value)` bounds for elements in
+    /// `[block_id * block_len .. ((block_id + 1) * block_len).min(self.num_vals()))`, computed
+    /// from block headers without reading packed block payloads.
+    #[inline]
+    fn block_value_bounds(&self, _block_id: usize) -> Option<(T, T)> {
+        None
+    }
+
     /// The number of values in the column.
     fn num_vals(&self) -> u32;
 
@@ -240,6 +255,16 @@ impl<T: Copy + PartialOrd + Debug + 'static> ColumnValues<T> for Arc<dyn ColumnV
     #[inline(always)]
     fn max_value(&self) -> T {
         self.as_ref().max_value()
+    }
+
+    #[inline(always)]
+    fn block_len(&self) -> Option<u32> {
+        self.as_ref().block_len()
+    }
+
+    #[inline(always)]
+    fn block_value_bounds(&self, block_id: usize) -> Option<(T, T)> {
+        self.as_ref().block_value_bounds(block_id)
     }
 
     #[inline(always)]

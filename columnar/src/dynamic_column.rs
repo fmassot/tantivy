@@ -1,16 +1,80 @@
 use std::net::Ipv6Addr;
+use std::ops::Range;
+use std::sync::Arc;
 use std::{fmt, io};
 
 use common::file_slice::FileSlice;
-use common::{ByteCount, DateTime, OwnedBytes};
+use common::{BinarySerializable, ByteCount, DateTime, HasLen, OwnedBytes};
 use serde::{Deserialize, Serialize};
 
 use crate::column::{BytesColumn, Column, StrColumn};
 #[cfg(feature = "plain_codec")]
 use crate::column::{PlainBytesColumn, PlainStrColumn};
-use crate::column_values::{StrictlyMonotonicFn, monotonic_map_column};
+use crate::column_values::monotonic_mapping::{
+    StrictlyMonotonicMappingInverter, StrictlyMonotonicMappingToInternal,
+};
+use crate::column_values::{
+    BlockwiseLinearCodec, BlockwiseLinearReader, CodecType, ColumnStats, StrictlyMonotonicFn,
+    monotonic_map_column,
+};
 use crate::columnar::{ColumnType, ColumnTypeAndCodec, StrColumnCodec};
 use crate::{Cardinality, ColumnIndex, ColumnValues, NumericalType, Version};
+
+const LAZY_BLOCKWISE_MIN_COLUMN_BYTES: usize = 64 * 1024;
+const LAZY_BLOCKWISE_HEAD_PROBE_BYTES: usize = 4 * 1024;
+const LAZY_BLOCKWISE_TAIL_PROBE_BYTES: usize = 384 * 1024;
+
+/// Parsed header and block-footer metadata for a full single-valued `BlockwiseLinear` column.
+///
+/// Enables async callers to inspect per-block `(min, max)` value bounds and selectively warm only
+/// the 512-doc block byte ranges that straddle query or histogram boundaries.
+#[derive(Clone)]
+pub struct BlockwiseLinearColumnMeta {
+    reader: BlockwiseLinearReader,
+    column_type: ColumnType,
+    data_start_in_column: usize,
+    data_len: usize,
+}
+
+impl BlockwiseLinearColumnMeta {
+    /// Physical column type (`DateTime`, `I64`, `U64`, `F64`, or `Bool`).
+    #[inline]
+    pub fn column_type(&self) -> ColumnType {
+        self.column_type
+    }
+
+    /// Number of 512-doc blocks in the column.
+    #[inline]
+    pub fn num_blocks(&self) -> usize {
+        self.reader.num_blocks()
+    }
+
+    /// Global minimum `u64`-encoded value of the column.
+    #[inline]
+    pub fn min_value(&self) -> u64 {
+        self.reader.min_value()
+    }
+
+    /// Global maximum `u64`-encoded value of the column.
+    #[inline]
+    pub fn max_value(&self) -> u64 {
+        self.reader.max_value()
+    }
+
+    /// Sound `(min_u64, max_u64)` bounds for `block_id` derived solely from the block footer.
+    #[inline]
+    pub fn block_value_bounds(&self, block_id: usize) -> Option<(u64, u64)> {
+        self.reader.compute_block_bounds(block_id)
+    }
+
+    /// Byte range `[start..end)` relative to [`DynamicColumnHandle::file_slice`] required to
+    /// unpack `block_id`.
+    #[inline]
+    pub fn block_byte_range_in_column(&self, block_id: usize) -> Range<usize> {
+        let rel = self.reader.block_data_range(block_id, self.data_len);
+        (self.data_start_in_column + rel.start)..(self.data_start_in_column + rel.end)
+    }
+}
 
 #[derive(Clone)]
 pub enum DynamicColumn {
@@ -328,8 +392,219 @@ impl DynamicColumnHandle {
             !self.column_type_and_codec.is_plain(),
             "opening a plain-encoded column requires the `plain_codec` feature"
         );
+        if matches!(
+            self.column_type(),
+            ColumnType::Bool
+                | ColumnType::I64
+                | ColumnType::U64
+                | ColumnType::F64
+                | ColumnType::DateTime
+        ) && let Some(lazy_reader) = self.try_open_full_blockwise_linear_lazy()?
+        {
+            return Ok(self.wrap_lazy_blockwise_dynamic_column(lazy_reader));
+        }
         let column_bytes: OwnedBytes = self.file_slice.read_bytes()?;
         self.open_internal(column_bytes)
+    }
+
+    fn wrap_lazy_blockwise_dynamic_column(&self, reader: BlockwiseLinearReader) -> DynamicColumn {
+        match self.column_type() {
+            ColumnType::U64 => DynamicColumn::U64(Column {
+                index: ColumnIndex::Full,
+                values: Arc::new(reader),
+            }),
+            ColumnType::I64 => DynamicColumn::I64(Column {
+                index: ColumnIndex::Full,
+                values: monotonic_map_column(
+                    reader,
+                    StrictlyMonotonicMappingInverter::from(
+                        StrictlyMonotonicMappingToInternal::<i64>::new(),
+                    ),
+                ),
+            }),
+            ColumnType::F64 => DynamicColumn::F64(Column {
+                index: ColumnIndex::Full,
+                values: monotonic_map_column(
+                    reader,
+                    StrictlyMonotonicMappingInverter::from(
+                        StrictlyMonotonicMappingToInternal::<f64>::new(),
+                    ),
+                ),
+            }),
+            ColumnType::Bool => DynamicColumn::Bool(Column {
+                index: ColumnIndex::Full,
+                values: monotonic_map_column(
+                    reader,
+                    StrictlyMonotonicMappingInverter::from(StrictlyMonotonicMappingToInternal::<
+                        bool,
+                    >::new()),
+                ),
+            }),
+            ColumnType::DateTime => DynamicColumn::DateTime(Column {
+                index: ColumnIndex::Full,
+                values: monotonic_map_column(
+                    reader,
+                    StrictlyMonotonicMappingInverter::from(StrictlyMonotonicMappingToInternal::<
+                        DateTime,
+                    >::new()),
+                ),
+            }),
+            _ => unreachable!("guarded by numeric/datetime column_type check"),
+        }
+    }
+
+    fn parse_lazy_blockwise_header(
+        &self,
+        head_bytes: &OwnedBytes,
+        column_index_num_bytes: usize,
+        footer_len: usize,
+        total_len: usize,
+    ) -> io::Result<Option<(ColumnStats, usize, usize)>> {
+        if column_index_num_bytes + 2 > head_bytes.len() {
+            return Ok(None);
+        }
+        let column_index = crate::column_index::open_column_index(
+            head_bytes.slice(0..column_index_num_bytes),
+            self.format_version,
+        )?;
+        if !matches!(column_index, ColumnIndex::Full) {
+            return Ok(None);
+        }
+        if head_bytes.as_slice()[column_index_num_bytes] != CodecType::BlockwiseLinear.to_code() {
+            return Ok(None);
+        }
+        let stats_slice_start = column_index_num_bytes + 1;
+        let mut stats_cursor: &[u8] = &head_bytes.as_slice()[stats_slice_start..];
+        let before_len = stats_cursor.len();
+        let Ok(stats) = ColumnStats::deserialize(&mut stats_cursor) else {
+            return Ok(None);
+        };
+        let stats_consumed = before_len - stats_cursor.len();
+        let data_start_in_column = stats_slice_start + stats_consumed;
+        let Some(footer_start_in_column) = total_len.checked_sub(8 + footer_len) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "BlockwiseLinear footer length exceeds column length",
+            ));
+        };
+        if footer_start_in_column < data_start_in_column {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "BlockwiseLinear footer overlaps column header",
+            ));
+        }
+        Ok(Some((stats, data_start_in_column, footer_start_in_column)))
+    }
+
+    fn try_open_full_blockwise_linear_lazy(&self) -> io::Result<Option<BlockwiseLinearReader>> {
+        let total_len = self.file_slice.len();
+        if total_len < LAZY_BLOCKWISE_MIN_COLUMN_BYTES {
+            return Ok(None);
+        }
+        let last8 = self.file_slice.read_bytes_slice(total_len - 8..total_len)?;
+        let footer_len = u32::from_le_bytes(last8.as_slice()[0..4].try_into().unwrap()) as usize;
+        let column_index_num_bytes =
+            u32::from_le_bytes(last8.as_slice()[4..8].try_into().unwrap()) as usize;
+        if column_index_num_bytes + 48 > LAZY_BLOCKWISE_HEAD_PROBE_BYTES {
+            return Ok(None);
+        }
+        let head_end = (column_index_num_bytes + 48).min(total_len - 8);
+        let head_bytes = self.file_slice.read_bytes_slice(0..head_end)?;
+        let Some((stats, data_start_in_column, footer_start_in_column)) = self
+            .parse_lazy_blockwise_header(
+                &head_bytes,
+                column_index_num_bytes,
+                footer_len,
+                total_len,
+            )?
+        else {
+            return Ok(None);
+        };
+        let footer_bytes = self
+            .file_slice
+            .read_bytes_slice(footer_start_in_column..total_len - 8)?;
+        let data_slice = self
+            .file_slice
+            .slice(data_start_in_column..footer_start_in_column);
+        let reader = BlockwiseLinearCodec::load_lazy(stats, footer_bytes.as_slice(), data_slice)?;
+        Ok(Some(reader))
+    }
+
+    /// Asynchronously reads only the header and block-footer of this column if it is a `>= 64 KiB`
+    /// `ColumnIndex::Full` `BlockwiseLinear` numeric/datetime column, returning `Ok(None)`
+    /// otherwise so callers fall back to warming the full column slice.
+    pub async fn inspect_full_blockwise_linear_async(
+        &self,
+    ) -> io::Result<Option<BlockwiseLinearColumnMeta>> {
+        if !matches!(
+            self.column_type(),
+            ColumnType::Bool
+                | ColumnType::I64
+                | ColumnType::U64
+                | ColumnType::F64
+                | ColumnType::DateTime
+        ) {
+            return Ok(None);
+        }
+        let total_len = self.file_slice.len();
+        if total_len < LAZY_BLOCKWISE_MIN_COLUMN_BYTES {
+            return Ok(None);
+        }
+        let head_end = LAZY_BLOCKWISE_HEAD_PROBE_BYTES.min(total_len);
+        let tail_probe_len = (total_len / 16).clamp(
+            LAZY_BLOCKWISE_HEAD_PROBE_BYTES,
+            LAZY_BLOCKWISE_TAIL_PROBE_BYTES,
+        );
+        let tail_start = total_len.saturating_sub(tail_probe_len);
+        let head_bytes = self.file_slice.read_bytes_slice_async(0..head_end).await?;
+        let tail_bytes = self
+            .file_slice
+            .read_bytes_slice_async(tail_start..total_len)
+            .await?;
+        let tail_slice = tail_bytes.as_slice();
+        let footer_len = u32::from_le_bytes(
+            tail_slice[tail_slice.len() - 8..tail_slice.len() - 4]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let column_index_num_bytes =
+            u32::from_le_bytes(tail_slice[tail_slice.len() - 4..].try_into().unwrap()) as usize;
+        if column_index_num_bytes + 48 > LAZY_BLOCKWISE_HEAD_PROBE_BYTES {
+            return Ok(None);
+        }
+        let Some((stats, data_start_in_column, footer_start_in_column)) = self
+            .parse_lazy_blockwise_header(
+                &head_bytes,
+                column_index_num_bytes,
+                footer_len,
+                total_len,
+            )?
+        else {
+            return Ok(None);
+        };
+        let owned_footer;
+        let footer_slice: &[u8] = if footer_start_in_column >= tail_start {
+            let rel_start = footer_start_in_column - tail_start;
+            let rel_end = (total_len - 8) - tail_start;
+            &tail_slice[rel_start..rel_end]
+        } else {
+            owned_footer = self
+                .file_slice
+                .read_bytes_slice_async(footer_start_in_column..total_len - 8)
+                .await?;
+            owned_footer.as_slice()
+        };
+        let data_len = footer_start_in_column - data_start_in_column;
+        let data_slice = self
+            .file_slice
+            .slice(data_start_in_column..footer_start_in_column);
+        let reader = BlockwiseLinearCodec::load_lazy(stats, footer_slice, data_slice)?;
+        Ok(Some(BlockwiseLinearColumnMeta {
+            reader,
+            column_type: self.column_type(),
+            data_start_in_column,
+            data_len,
+        }))
     }
 
     /// Returns the codec of `Str` and `Bytes` columns, and `None` for other column types.
@@ -358,6 +633,20 @@ impl DynamicColumnHandle {
     pub fn open_u64_lenient(&self) -> io::Result<Option<Column<u64>>> {
         if self.column_type_and_codec.is_plain() {
             return Err(plain_column_has_no_u64_representation());
+        }
+        if matches!(
+            self.column_type(),
+            ColumnType::Bool
+                | ColumnType::I64
+                | ColumnType::U64
+                | ColumnType::F64
+                | ColumnType::DateTime
+        ) && let Some(lazy_reader) = self.try_open_full_blockwise_linear_lazy()?
+        {
+            return Ok(Some(Column {
+                index: ColumnIndex::Full,
+                values: Arc::new(lazy_reader),
+            }));
         }
         let column_bytes = self.file_slice.read_bytes()?;
         match self.column_type() {
