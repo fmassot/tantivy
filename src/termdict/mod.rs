@@ -78,6 +78,15 @@ const CURRENT_TYPE: DictionaryType = DictionaryType::SSTable;
 #[derive(Clone)]
 pub struct TermDictionary(InnerTermDict);
 
+/// Maximum byte length of a merged run of strictly contiguous SSTable blocks returned by
+/// [`TermDictionary::candidate_block_ranges`].
+///
+/// Merging contiguous ~4 KiB blocks up to 512 KiB cuts stream items and buffer allocations by
+/// over two orders of magnitude on broad automatons while still yielding chunks small enough to
+/// overlap streaming I/O with ZSTD decompression and automaton matching.
+#[cfg(feature = "quickwit")]
+const MAX_MERGED_CANDIDATE_BLOCK_BYTES: usize = 512 * 1024;
+
 impl TermDictionary {
     /// Opens a `TermDictionary`.
     pub fn open(file: FileSlice) -> io::Result<Self> {
@@ -159,16 +168,31 @@ impl TermDictionary {
 
     /// Returns the byte ranges and first term ordinals of blocks that may contain a matching
     /// term, in dictionary order.
+    ///
+    /// Strictly contiguous blocks (`previous_range.end == block.byte_range.start`) are merged up
+    /// to [`MAX_MERGED_CANDIDATE_BLOCK_BYTES`], keeping the first block's `first_ordinal`.
+    /// [`sstable::BlockReader`] reads consecutive blocks from a single slice while preserving
+    /// contiguous term ordinals.
     #[cfg(feature = "quickwit")]
     pub(crate) fn candidate_block_ranges(
         &self,
         automaton: &impl Automaton,
     ) -> (Vec<std::ops::Range<usize>>, Vec<TermOrdinal>) {
-        self.0
-            .sstable_index
-            .get_block_for_automaton(automaton)
-            .map(|(_, block)| (block.byte_range, block.first_ordinal))
-            .unzip()
+        let mut byte_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut first_ordinals: Vec<TermOrdinal> = Vec::new();
+        for (_, block) in self.0.sstable_index.get_block_for_automaton(automaton) {
+            if let Some(last_range) = byte_ranges.last_mut() {
+                if last_range.end == block.byte_range.start
+                    && (block.byte_range.end - last_range.start) <= MAX_MERGED_CANDIDATE_BLOCK_BYTES
+                {
+                    last_range.end = block.byte_range.end;
+                    continue;
+                }
+            }
+            byte_ranges.push(block.byte_range);
+            first_ordinals.push(block.first_ordinal);
+        }
+        (byte_ranges, first_ordinals)
     }
 
     /// Streams the bytes of the requested dictionary blocks paired with their first term ordinal.
