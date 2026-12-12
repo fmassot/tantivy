@@ -20,6 +20,8 @@ use tantivy_fst::automaton::{AlwaysMatch, Automaton};
 use crate::directory::FileHandle;
 use crate::directory::FileSlice;
 use crate::positions::PositionReader;
+#[cfg(feature = "quickwit")]
+use crate::postings::compression::{vint as postings_vint, COMPRESSION_BLOCK_SIZE};
 use crate::postings::{BlockSegmentPostings, SegmentPostings, TermInfo};
 use crate::schema::{IndexRecordOption, Term, Type};
 use crate::termdict::TermDictionary;
@@ -91,22 +93,118 @@ impl PostingListMetadata {
         self.byte_offset_after_previous_list = range.end;
     }
 
-    fn into_ranges_and_doc_freqs(self) -> impl Iterator<Item = (Range<usize>, u32)> + Clone {
-        let mut metadata_bytes = OwnedBytes::new(self.metadata_bytes);
-        let mut previous_end = 0;
-        std::iter::from_fn(move || {
-            if metadata_bytes.is_empty() {
-                return None;
-            }
-            let mut next = || {
-                VInt::deserialize_u64(&mut metadata_bytes).expect("complete posting list metadata")
-            };
-            let start = previous_end + next() as usize;
-            let end = start + next() as usize;
-            previous_end = end;
-            Some((start..end, next() as u32))
-        })
+    fn into_contiguous_chunks(self, max_chunk_bytes: usize) -> PostingChunkCursor {
+        PostingChunkCursor {
+            metadata_bytes: OwnedBytes::new(self.metadata_bytes),
+            previous_end: 0,
+            max_chunk_bytes,
+        }
     }
+}
+
+/// Groups strictly contiguous (`gap == 0`) matching posting lists from [`PostingListMetadata`]
+/// into merged `.idx` byte ranges of at most `max_chunk_bytes`, paired with the zero-copy slice
+/// of VInt `(gap, len, doc_freq)` triples describing the lists in each merged range.
+///
+/// Invariant: chunks NEVER bridge non-zero gaps (`gap > 0`), so no unmatched posting list bytes
+/// are ever included in any emitted range.
+#[cfg(feature = "quickwit")]
+#[derive(Clone)]
+struct PostingChunkCursor {
+    metadata_bytes: OwnedBytes,
+    previous_end: usize,
+    max_chunk_bytes: usize,
+}
+
+#[cfg(feature = "quickwit")]
+impl Iterator for PostingChunkCursor {
+    type Item = (Range<usize>, OwnedBytes);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.metadata_bytes.is_empty() {
+            return None;
+        }
+        let initial_bytes = self.metadata_bytes.clone();
+        let gap = VInt::deserialize_u64(&mut self.metadata_bytes)
+            .expect("complete posting list metadata") as usize;
+        let first_len = VInt::deserialize_u64(&mut self.metadata_bytes)
+            .expect("complete posting list metadata") as usize;
+        let _first_doc_freq = VInt::deserialize_u64(&mut self.metadata_bytes)
+            .expect("complete posting list metadata");
+
+        let chunk_start = self.previous_end + gap;
+        let mut chunk_end = chunk_start + first_len;
+        let mut consumed_meta_len = initial_bytes.len() - self.metadata_bytes.len();
+
+        while !self.metadata_bytes.is_empty() {
+            let mut lookahead = self.metadata_bytes.as_slice();
+            let next_gap = VInt::deserialize_u64(&mut lookahead)
+                .expect("complete posting list metadata") as usize;
+            if next_gap != 0 {
+                break;
+            }
+            let next_len = VInt::deserialize_u64(&mut lookahead)
+                .expect("complete posting list metadata") as usize;
+            if (chunk_end - chunk_start) + next_len > self.max_chunk_bytes {
+                break;
+            }
+            let _next_doc_freq =
+                VInt::deserialize_u64(&mut lookahead).expect("complete posting list metadata");
+            let triple_bytes = self.metadata_bytes.len() - lookahead.len();
+            self.metadata_bytes.advance(triple_bytes);
+            consumed_meta_len += triple_bytes;
+            chunk_end += next_len;
+        }
+
+        self.previous_end = chunk_end;
+        Some((
+            chunk_start..chunk_end,
+            initial_bytes.slice(0..consumed_meta_len),
+        ))
+    }
+}
+
+#[cfg(feature = "quickwit")]
+async fn read_next_dictionary_batch(
+    dictionary_blocks: &mut futures_util::stream::BoxStream<
+        '_,
+        io::Result<(OwnedBytes, sstable::TermOrdinal)>,
+    >,
+    target_bytes: usize,
+) -> io::Result<Vec<(OwnedBytes, sstable::TermOrdinal)>> {
+    let mut batch = Vec::new();
+    let mut batch_bytes = 0usize;
+    while let Some(block) = dictionary_blocks.try_next().await? {
+        batch_bytes += block.0.len();
+        batch.push(block);
+        if batch_bytes >= target_bytes {
+            break;
+        }
+    }
+    Ok(batch)
+}
+
+#[cfg(feature = "quickwit")]
+async fn read_next_postings_batch(
+    posting_chunks: &mut futures_util::stream::Fuse<
+        futures_util::stream::BoxStream<'_, io::Result<OwnedBytes>>,
+    >,
+    chunk_metadatas: &mut impl Iterator<Item = OwnedBytes>,
+    target_bytes: usize,
+) -> io::Result<Vec<(OwnedBytes, OwnedBytes)>> {
+    let mut batch = Vec::new();
+    let mut batch_bytes = 0usize;
+    while let Some(chunk_bytes) = posting_chunks.try_next().await? {
+        let chunk_metadata = chunk_metadatas
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unexpected posting list"))?;
+        batch_bytes += chunk_bytes.len() + std::mem::size_of::<(OwnedBytes, OwnedBytes)>();
+        batch.push((chunk_bytes, chunk_metadata));
+        if batch_bytes >= target_bytes {
+            break;
+        }
+    }
+    Ok(batch)
 }
 
 /// The inverted index reader is in charge of accessing
@@ -581,7 +679,8 @@ impl InvertedIndexReader {
         E: Fn(Box<dyn FnOnce() -> io::Result<()> + Send>) -> F,
         F: std::future::Future<Output = io::Result<()>>,
     {
-        const TARGET_BYTES_PER_CPU_TASK: usize = 1024 * 1024;
+        const TARGET_DICT_BYTES_PER_CPU_TASK: usize = 512 * 1024;
+        const TARGET_POSTINGS_BYTES_PER_CPU_TASK: usize = 1024 * 1024;
         let executor = &CallbackExecutor(executor);
         let termdict = self.termdict.clone();
         let (mut automaton, (byte_ranges, first_ordinals), mut bitset) = executor
@@ -595,83 +694,123 @@ impl InvertedIndexReader {
             return Ok(bitset);
         }
         let mut dictionary_blocks = self.termdict.stream_blocks(byte_ranges, first_ordinals);
-        let flush_batch = |batch, automaton: A, mut postinglist_metadata: PostingListMetadata| async move {
-            let mut terms = self
-                .termdict
-                .search(automaton)
-                .without_keys()
-                .into_stream_from_delta_reader(sstable::DeltaReader::from_multiple_blocks(batch))?;
-            executor
-                .spawn_blocking(move || {
-                    while let Some(info) = terms.next_without_key() {
-                        postinglist_metadata.push(info);
-                    }
-                    (terms.into_automaton(), postinglist_metadata)
-                })
-                .await
-        };
         let mut postinglist_metadata = PostingListMetadata::default();
-        let mut batch = Vec::new();
-        let mut batch_bytes = 0;
-        // We don't want to block the async runtime, and we don't want to call spawn_blocking for
-        // every block, so we batch blocks together until we reach a target number of bytes.
-        while let Some(block) = dictionary_blocks.try_next().await? {
-            batch_bytes += block.0.len();
-            batch.push(block);
-            if batch_bytes >= TARGET_BYTES_PER_CPU_TASK {
-                (automaton, postinglist_metadata) =
-                    flush_batch(batch, automaton, postinglist_metadata).await?;
-                batch = Vec::new();
-                batch_bytes = 0;
-            }
+        let mut current_dict_batch =
+            read_next_dictionary_batch(&mut dictionary_blocks, TARGET_DICT_BYTES_PER_CPU_TASK)
+                .await?;
+        while !current_dict_batch.is_empty() {
+            let termdict = self.termdict.clone();
+            let batch_to_scan = current_dict_batch;
+            let scan_future = async {
+                executor
+                    .spawn_blocking(move || -> io::Result<(A, PostingListMetadata)> {
+                        let mut terms = termdict
+                            .search(automaton)
+                            .without_keys()
+                            .into_stream_from_delta_reader(
+                                sstable::DeltaReader::from_multiple_blocks(batch_to_scan),
+                            )?;
+                        let mut metadata = postinglist_metadata;
+                        while let Some(info) = terms.next_without_key() {
+                            metadata.push(info);
+                        }
+                        Ok((terms.into_automaton(), metadata))
+                    })
+                    .await?
+            };
+            let next_batch_future =
+                read_next_dictionary_batch(&mut dictionary_blocks, TARGET_DICT_BYTES_PER_CPU_TASK);
+            let ((returned_automaton, returned_metadata), next_dict_batch) =
+                futures_util::future::try_join(scan_future, next_batch_future).await?;
+            automaton = returned_automaton;
+            postinglist_metadata = returned_metadata;
+            current_dict_batch = next_dict_batch;
         }
         drop(dictionary_blocks);
-        if !batch.is_empty() {
-            (_, postinglist_metadata) = flush_batch(batch, automaton, postinglist_metadata).await?;
-        }
-        let ranges_and_doc_freqs = postinglist_metadata.into_ranges_and_doc_freqs();
-        let posting_ranges = ranges_and_doc_freqs.clone().map(|(range, _)| range);
-        let mut doc_freqs = ranges_and_doc_freqs.map(|(_, doc_freq)| doc_freq);
-        let mut posting_lists = self
+
+        let chunk_cursor =
+            postinglist_metadata.into_contiguous_chunks(TARGET_POSTINGS_BYTES_PER_CPU_TASK);
+        let posting_ranges = chunk_cursor.clone().map(|(range, _)| range);
+        let mut chunk_metadatas = chunk_cursor.map(|(_, metadata)| metadata);
+        let mut posting_chunks = self
             .postings_file_slice
             .stream_ranges(Box::new(posting_ranges))
             .fuse();
         let record_option = self.record_option;
-        while !posting_lists.is_done() {
-            let mut batch = Vec::new();
-            let mut batch_bytes = 0;
-            while let Some(posting_list_bytes) = posting_lists.try_next().await? {
-                let doc_freq = doc_freqs.next().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "unexpected posting list")
-                })?;
-                batch_bytes += posting_list_bytes.len() + std::mem::size_of::<(u32, OwnedBytes)>();
-                batch.push((doc_freq, posting_list_bytes));
-                if batch_bytes >= TARGET_BYTES_PER_CPU_TASK {
-                    break;
-                }
-            }
-            if batch.is_empty() {
-                break;
-            }
-            bitset = executor
-                .spawn_blocking(move || -> io::Result<BitSet> {
-                    for (doc_freq, posting_list_bytes) in batch {
-                        let mut postings = BlockSegmentPostings::open(
-                            doc_freq,
-                            posting_list_bytes,
-                            record_option,
-                            IndexRecordOption::Basic,
-                        )?;
-                        while !postings.docs().is_empty() {
-                            for &doc in postings.docs() {
-                                bitset.insert(doc);
+        let mut current_postings_batch = read_next_postings_batch(
+            &mut posting_chunks,
+            &mut chunk_metadatas,
+            TARGET_POSTINGS_BYTES_PER_CPU_TASK,
+        )
+        .await?;
+        while !current_postings_batch.is_empty() {
+            let batch_to_decode = current_postings_batch;
+            let decode_future = async {
+                executor
+                    .spawn_blocking(move || -> io::Result<BitSet> {
+                        // Reused across all short VInt posting lists (`doc_freq < 128`) in the
+                        // batch to avoid zero-initializing 1.5 KiB of `BlockDecoder` arrays per
+                        // singleton/rare term.
+                        let mut short_docs = [0u32; COMPRESSION_BLOCK_SIZE];
+                        for (chunk_bytes, chunk_metadata) in batch_to_decode {
+                            let mut metadata_slice = chunk_metadata.as_slice();
+                            let chunk_slice = chunk_bytes.as_slice();
+                            let mut byte_offset = 0usize;
+                            while !metadata_slice.is_empty() {
+                                let _gap = VInt::deserialize_u64(&mut metadata_slice)
+                                    .expect("complete posting list metadata");
+                                let list_len = VInt::deserialize_u64(&mut metadata_slice)
+                                    .expect("complete posting list metadata")
+                                    as usize;
+                                let doc_freq = VInt::deserialize_u64(&mut metadata_slice)
+                                    .expect("complete posting list metadata")
+                                    as u32;
+                                let list_end = byte_offset + list_len;
+                                let num_docs = doc_freq as usize;
+                                if num_docs == 0 {
+                                    byte_offset = list_end;
+                                    continue;
+                                }
+                                if num_docs < COMPRESSION_BLOCK_SIZE {
+                                    postings_vint::uncompress_sorted(
+                                        &chunk_slice[byte_offset..list_end],
+                                        &mut short_docs[..num_docs],
+                                        0,
+                                    );
+                                    for &doc in &short_docs[..num_docs] {
+                                        bitset.insert(doc);
+                                    }
+                                } else {
+                                    let mut postings = BlockSegmentPostings::open(
+                                        doc_freq,
+                                        chunk_bytes.slice(byte_offset..list_end),
+                                        record_option,
+                                        IndexRecordOption::Basic,
+                                    )?;
+                                    while !postings.docs().is_empty() {
+                                        for &doc in postings.docs() {
+                                            bitset.insert(doc);
+                                        }
+                                        postings.advance();
+                                    }
+                                }
+                                byte_offset = list_end;
                             }
-                            postings.advance();
+                            debug_assert_eq!(byte_offset, chunk_slice.len());
                         }
-                    }
-                    Ok(bitset)
-                })
-                .await??;
+                        Ok(bitset)
+                    })
+                    .await?
+            };
+            let next_batch_future = read_next_postings_batch(
+                &mut posting_chunks,
+                &mut chunk_metadatas,
+                TARGET_POSTINGS_BYTES_PER_CPU_TASK,
+            );
+            let (returned_bitset, next_postings_batch) =
+                futures_util::future::try_join(decode_future, next_batch_future).await?;
+            bitset = returned_bitset;
+            current_postings_batch = next_postings_batch;
         }
         Ok(bitset)
     }

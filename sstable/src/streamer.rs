@@ -371,9 +371,13 @@ where
                 self.key.set_key(implied_prefix);
                 self.key.update_with_prefix(common_prefix_len, suffix);
                 let mut state: A::State = self.states.last().unwrap().clone();
-                for b in implied_prefix.iter().copied().chain(suffix.iter().copied()) {
-                    state = self.automaton.accept(&state, b);
+                for byte in implied_prefix.iter().copied().chain(suffix.iter().copied()) {
+                    state = self.automaton.accept(&state, byte);
                     self.states.push(state.clone());
+                    if self.automaton.will_always_match(&state) {
+                        self.always_match_at = Some(self.states.len() - 1);
+                        break;
+                    }
                 }
                 self.lower_bound_reached = true;
                 return prefix_and_suffix_match_upper_bound(
@@ -438,29 +442,63 @@ where
             return false;
         }
 
-        loop {
+        'entry: loop {
             let common_prefix_len = self.delta_reader.common_prefix_len();
             self.states.truncate(common_prefix_len + 1);
-            // TODO we could detect when we reach a !can_match, and skip both state and key
-            // computation until we truncate that can_t_match out of our state. it's already
-            // done at the block layer, so not as important
             let mut state: A::State = self.states.last().unwrap().clone();
-            for &b in self.delta_reader.suffix() {
-                state = self.automaton.accept(&state, b);
-                self.states.push(state.clone());
-            }
-            let matches = self.automaton.is_match(&state);
-            if matches {
-                self.always_match_at = self
-                    .states
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .take_while(|(_i, state)| self.automaton.will_always_match(state))
-                    .last()
-                    .map(|(i, _state)| i);
+            let mut dead_suffix_idx = None;
+            {
+                let suffix = self.delta_reader.suffix();
+                for (suffix_idx, &byte) in suffix.iter().enumerate() {
+                    state = self.automaton.accept(&state, byte);
+                    if !self.automaton.can_match(&state) {
+                        dead_suffix_idx = Some(suffix_idx);
+                        break;
+                    }
+                    self.states.push(state.clone());
+                    if self.automaton.will_always_match(&state) {
+                        // Invariant: none of `self.states[..self.states.len() - 1]` satisfies
+                        // `will_always_match`, so `self.states.len() - 1` is the minimal prefix
+                        // length from which every extension matches, and `self.states` retains all
+                        // states needed once `common_prefix_len` drops below `always_match_at`.
+                        self.always_match_at = Some(self.states.len() - 1);
+                        return self.reconstruct_key_and_check_upper_bound::<NO_BOUND>();
+                    }
+                }
             }
 
+            if let Some(suffix_idx) = dead_suffix_idx {
+                let dead_prefix_len = common_prefix_len + suffix_idx + 1;
+                debug_assert_eq!(self.states.len(), dead_prefix_len);
+                if NO_BOUND {
+                    // Preserve the dead prefix of length `dead_prefix_len` in `self.key` so the
+                    // first non-skipped entry (which has `common_prefix_len < dead_prefix_len`)
+                    // finds its shared prefix intact in both `self.key` and `self.states`.
+                    self.key.update_with_prefix(
+                        common_prefix_len,
+                        &self.delta_reader.suffix()[..=suffix_idx],
+                    );
+                    while self.advance_delta_reader() {
+                        if self.delta_reader.common_prefix_len() < dead_prefix_len {
+                            continue 'entry;
+                        }
+                    }
+                    return false;
+                }
+                loop {
+                    if !self.reconstruct_key_and_check_upper_bound::<false>() {
+                        return false;
+                    }
+                    if !self.advance_delta_reader() {
+                        return false;
+                    }
+                    if self.delta_reader.common_prefix_len() < dead_prefix_len {
+                        continue 'entry;
+                    }
+                }
+            }
+
+            let matches = self.automaton.is_match(&state);
             if !self.reconstruct_key_and_check_upper_bound::<NO_BOUND>() {
                 return false;
             }
@@ -727,6 +765,98 @@ mod tests {
         assert_eq!(term_streamer.term_ord(), 2);
         assert_eq!(term_streamer.value(), &2u64);
         assert!(!term_streamer.advance());
+    }
+
+    #[test]
+    fn test_sstable_automaton_dead_prefix_and_always_match_across_blocks() -> io::Result<()> {
+        let mut dict_builder = Dictionary::<MonotonicU64SSTable>::builder(Vec::new())?;
+        let mut all_entries: Vec<(Vec<u8>, u64)> = Vec::new();
+        for group in [
+            "alpha",
+            "conifer",
+            "coniferous",
+            "connection",
+            "connector",
+            "zebra",
+        ] {
+            for idx in 0..300u64 {
+                let key =
+                    format!("{group}_{idx:04}_payload_with_long_trailing_suffix").into_bytes();
+                let ord = all_entries.len() as u64;
+                dict_builder.insert(&key, &ord)?;
+                all_entries.push((key, ord));
+            }
+        }
+        let dict: Dictionary<MonotonicU64SSTable> =
+            Dictionary::from_bytes(OwnedBytes::new(dict_builder.finish()?))?;
+
+        type KeyPredicate = fn(&[u8]) -> bool;
+        let test_cases: [(&str, KeyPredicate); 5] = [
+            (".*nnec.*", |key| {
+                key.windows(4).any(|window| window == b"nnec")
+            }),
+            ("connec.*", |key| key.starts_with(b"connec")),
+            (".*0042.*", |key| {
+                key.windows(4).any(|window| window == b"0042")
+            }),
+            ("conifer_01.*", |key| key.starts_with(b"conifer_01")),
+            (".*trailing_suffix", |key| key.ends_with(b"trailing_suffix")),
+        ];
+
+        for (pattern, predicate) in test_cases {
+            let expected: Vec<(&[u8], u64)> = all_entries
+                .iter()
+                .filter(|(key, _)| predicate(key))
+                .map(|(key, ord)| (key.as_slice(), *ord))
+                .collect();
+
+            // Keyed stream (`K = Vec<u8>`).
+            let automaton = tantivy_fst::Regex::new(pattern).unwrap();
+            let mut keyed = dict.search(automaton).into_stream()?;
+            let mut actual_keyed = Vec::new();
+            while keyed.advance() {
+                assert_eq!(keyed.term_ord(), *keyed.value());
+                actual_keyed.push((keyed.key().to_vec(), *keyed.value()));
+            }
+            assert_eq!(actual_keyed.len(), expected.len(), "pattern={pattern}");
+            for ((actual_key, actual_ord), (expected_key, expected_ord)) in
+                actual_keyed.iter().zip(&expected)
+            {
+                assert_eq!(actual_key.as_slice(), *expected_key);
+                assert_eq!(*actual_ord, *expected_ord);
+            }
+
+            // Keyless stream (`K = WithoutKeys`).
+            let automaton = tantivy_fst::Regex::new(pattern).unwrap();
+            let mut keyless = dict.search(automaton).without_keys().into_stream()?;
+            let mut actual_ords = Vec::new();
+            while keyless.advance() {
+                assert_eq!(keyless.term_ord(), *keyless.value());
+                actual_ords.push(*keyless.value());
+            }
+            let expected_ords: Vec<u64> = expected.iter().map(|(_, ord)| *ord).collect();
+            assert_eq!(actual_ords, expected_ords, "pattern={pattern}");
+
+            // Bounded stream (`ge` + `lt`, exercising `initialize()` and `NO_BOUND = false`).
+            let lower = b"conifer_0050".as_slice();
+            let upper = b"connector_0150".as_slice();
+            let automaton = tantivy_fst::Regex::new(pattern).unwrap();
+            let mut bounded = dict.search(automaton).ge(lower).lt(upper).into_stream()?;
+            let mut actual_bounded = Vec::new();
+            while bounded.advance() {
+                actual_bounded.push((bounded.key().to_vec(), *bounded.value()));
+            }
+            let expected_bounded: Vec<(Vec<u8>, u64)> = expected
+                .iter()
+                .filter(|(key, _)| *key >= lower && *key < upper)
+                .map(|(key, ord)| (key.to_vec(), *ord))
+                .collect();
+            assert_eq!(
+                actual_bounded, expected_bounded,
+                "bounded pattern={pattern}"
+            );
+        }
+        Ok(())
     }
 
     // TODO add test for sparse search with a block of poison (starts with 0xffffffff) => such a
