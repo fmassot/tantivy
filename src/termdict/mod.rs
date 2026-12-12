@@ -39,6 +39,8 @@ use std::io;
 use common::file_slice::FileSlice;
 use common::BinarySerializable;
 pub use common::{KeyTracking, WithoutKeys};
+#[cfg(feature = "quickwit")]
+pub use sstable::RequiredBytes;
 use tantivy_fst::Automaton;
 
 use self::termdict::{

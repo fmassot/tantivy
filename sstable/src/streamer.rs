@@ -7,7 +7,7 @@ use common::{ByteCount, KeyTracking, WithoutKeys};
 use tantivy_fst::Automaton;
 use tantivy_fst::automaton::AlwaysMatch;
 
-use crate::delta::DeltaKeyComparator;
+use crate::delta::{DeltaKeyComparator, OrdinalJump, RequiredBytes};
 use crate::dictionary::Dictionary;
 use crate::{DeltaReader, SSTable, TermOrdinal};
 
@@ -25,6 +25,7 @@ where
     lower: Bound<Vec<u8>>,
     upper: Bound<Vec<u8>>,
     limit: Option<u64>,
+    required_bytes: Option<RequiredBytes>,
     _key_tracking: PhantomData<K>,
 }
 
@@ -81,6 +82,7 @@ where
             lower: Bound::Unbounded,
             upper: Bound::Unbounded,
             limit: None,
+            required_bytes: None,
             _key_tracking: PhantomData,
         }
     }
@@ -93,6 +95,7 @@ where
             lower: self.lower,
             upper: self.upper,
             limit: self.limit,
+            required_bytes: self.required_bytes,
             _key_tracking: PhantomData,
         }
     }
@@ -136,6 +139,13 @@ where
     /// more than `limit` elements.
     pub fn limit(mut self, limit: u64) -> Self {
         self.limit = Some(limit);
+        self
+    }
+
+    /// Supplies an optional required-bytes pre-filter for whole-block SSTable skipping on
+    /// unbounded automaton scans. See [`RequiredBytes`].
+    pub fn with_required_bytes(mut self, required_bytes: Option<RequiredBytes>) -> Self {
+        self.required_bytes = required_bytes;
         self
     }
 
@@ -189,14 +199,24 @@ where
         } else {
             None
         };
+        let active_required_bytes = if self.lower == Bound::Unbounded
+            && self.upper == Bound::Unbounded
+            && !self.automaton.is_match(&start_state)
+        {
+            self.required_bytes
+        } else {
+            None
+        };
+        let delta_reader = delta_reader.with_required_bytes(active_required_bytes);
 
         Ok(Streamer {
             automaton: self.automaton,
             states: vec![start_state],
+            states_len: 1,
             always_match_at,
             delta_reader,
             key: K::make_default(),
-            term_ord: first_term.checked_sub(1),
+            term_ord: first_term.wrapping_sub(1),
             lower_bound_reached: self.lower == Bound::Unbounded,
             lower_bound: self.lower,
             upper_bound: self.upper,
@@ -243,6 +263,7 @@ where
             lower: self.lower,
             upper: self.upper,
             limit: self.limit,
+            required_bytes: self.required_bytes,
             _key_tracking: PhantomData,
         };
         let mut streamer = builder_without_keys.into_stream()?;
@@ -267,10 +288,15 @@ where
     K: KeyTracking,
 {
     automaton: A,
+    /// Pre-grown buffer of automaton states along the current key prefix (`states[0]` is
+    /// `start()`, `states[..states_len]` holds the active states for the current key).
+    /// Retaining capacity avoids per-byte `Vec::push` capacity checks and per-term
+    /// `Vec::truncate` calls.
     states: Vec<A::State>,
+    states_len: usize,
     delta_reader: crate::DeltaReader<TSSTable::ValueReader>,
     key: K,
-    term_ord: Option<TermOrdinal>,
+    term_ord: TermOrdinal,
     lower_bound: Bound<Vec<u8>>,
     upper_bound: Bound<Vec<u8>>,
     upper_bound_comparator: DeltaKeyComparator,
@@ -287,10 +313,11 @@ where TSSTable: SSTable
         Streamer {
             automaton: AlwaysMatch,
             states: vec![AlwaysMatch.start()],
+            states_len: 1,
             always_match_at: Some(0),
             delta_reader: DeltaReader::empty(),
             key: Vec::new(),
-            term_ord: None,
+            term_ord: u64::MAX,
             lower_bound_reached: true,
             lower_bound: Bound::Unbounded,
             upper_bound: Bound::Unbounded,
@@ -330,13 +357,20 @@ where
         // An automaton prunes whole blocks, so the ordinal is not simply the previous one
         // plus one: on entering a new slice it jumps to that slice's first term ordinal.
         // Counting alone would report a term's position among the blocks actually scanned.
-        self.term_ord = Some(match self.delta_reader.take_first_ordinal() {
-            Some(first_ordinal) => first_ordinal,
-            None => self
-                .term_ord
-                .map(|term_ord| term_ord + 1u64)
-                .unwrap_or(0u64),
-        });
+        // `pending_first_ordinal` can only be populated on a newly loaded block (`idx == 0`).
+        if self.delta_reader.is_first_in_block() {
+            match self.delta_reader.take_ordinal_jump() {
+                OrdinalJump::Absolute(first_ordinal) => {
+                    self.term_ord = first_ordinal;
+                    return true;
+                }
+                OrdinalJump::Relative(skipped) => {
+                    self.term_ord = self.term_ord.wrapping_add(1 + skipped);
+                    return true;
+                }
+            }
+        }
+        self.term_ord = self.term_ord.wrapping_add(1);
         true
     }
 
@@ -370,15 +404,25 @@ where
                 let implied_prefix = &lower_bound_key[..common_prefix_len];
                 self.key.set_key(implied_prefix);
                 self.key.update_with_prefix(common_prefix_len, suffix);
-                let mut state: A::State = self.states.last().unwrap().clone();
-                for byte in implied_prefix.iter().copied().chain(suffix.iter().copied()) {
+                let mut state: A::State = self.states[0].clone();
+                let max_needed_len = 1 + implied_prefix.len() + suffix.len();
+                if max_needed_len > self.states.len() {
+                    self.states.resize(max_needed_len.max(64), state.clone());
+                }
+                let mut filled_len = 1usize;
+                for (slot, byte) in self.states[1..max_needed_len]
+                    .iter_mut()
+                    .zip(implied_prefix.iter().copied().chain(suffix.iter().copied()))
+                {
                     state = self.automaton.accept(&state, byte);
-                    self.states.push(state.clone());
+                    *slot = state.clone();
+                    filled_len += 1;
                     if self.automaton.will_always_match(&state) {
-                        self.always_match_at = Some(self.states.len() - 1);
+                        self.always_match_at = Some(filled_len - 1);
                         break;
                     }
                 }
+                self.states_len = filled_len;
                 self.lower_bound_reached = true;
                 return prefix_and_suffix_match_upper_bound(
                     &mut self.upper_bound_comparator,
@@ -401,7 +445,7 @@ where
                 // no key within the bounds at all
                 return false;
             }
-            if self.automaton.is_match(self.states.last().unwrap()) {
+            if self.automaton.is_match(&self.states[self.states_len - 1]) {
                 return true;
             }
         }
@@ -444,32 +488,42 @@ where
 
         'entry: loop {
             let common_prefix_len = self.delta_reader.common_prefix_len();
-            self.states.truncate(common_prefix_len + 1);
-            let mut state: A::State = self.states.last().unwrap().clone();
+            let mut state: A::State = self.states[common_prefix_len].clone();
+            let next_pos = common_prefix_len + 1;
             let mut dead_suffix_idx = None;
-            {
+            let new_states_len = {
                 let suffix = self.delta_reader.suffix();
-                for (suffix_idx, &byte) in suffix.iter().enumerate() {
+                let needed_len = next_pos + suffix.len();
+                if needed_len > self.states.len() {
+                    self.states.resize(needed_len.max(64), state.clone());
+                }
+                let mut filled_len = needed_len;
+                for (suffix_idx, (slot, &byte)) in self.states[next_pos..needed_len]
+                    .iter_mut()
+                    .zip(suffix.iter())
+                    .enumerate()
+                {
                     state = self.automaton.accept(&state, byte);
                     if !self.automaton.can_match(&state) {
                         dead_suffix_idx = Some(suffix_idx);
+                        filled_len = next_pos + suffix_idx;
                         break;
                     }
-                    self.states.push(state.clone());
+                    *slot = state.clone();
                     if self.automaton.will_always_match(&state) {
-                        // Invariant: none of `self.states[..self.states.len() - 1]` satisfies
-                        // `will_always_match`, so `self.states.len() - 1` is the minimal prefix
-                        // length from which every extension matches, and `self.states` retains all
-                        // states needed once `common_prefix_len` drops below `always_match_at`.
-                        self.always_match_at = Some(self.states.len() - 1);
+                        let matched_len = next_pos + suffix_idx + 1;
+                        self.states_len = matched_len;
+                        self.always_match_at = Some(matched_len - 1);
                         return self.reconstruct_key_and_check_upper_bound::<NO_BOUND>();
                     }
                 }
-            }
+                filled_len
+            };
+            self.states_len = new_states_len;
 
             if let Some(suffix_idx) = dead_suffix_idx {
                 let dead_prefix_len = common_prefix_len + suffix_idx + 1;
-                debug_assert_eq!(self.states.len(), dead_prefix_len);
+                debug_assert_eq!(self.states_len, dead_prefix_len);
                 if NO_BOUND {
                     // Preserve the dead prefix of length `dead_prefix_len` in `self.key` so the
                     // first non-skipped entry (which has `common_prefix_len < dead_prefix_len`)
@@ -534,7 +588,11 @@ where
     /// May panic if the called as `.advance()` as never
     /// been called before.
     pub fn term_ord(&self) -> TermOrdinal {
-        self.term_ord.unwrap_or(0u64)
+        if self.term_ord == u64::MAX {
+            0u64
+        } else {
+            self.term_ord
+        }
     }
 
     /// Accesses the current value.
@@ -856,6 +914,51 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_required_bytes_skips_blocks_preserving_exact_ordinals() {
+        use crate::RequiredBytes;
+
+        let mut builder = Dictionary::<MonotonicU64SSTable>::builder(Vec::new()).unwrap();
+        // Force small ~64-byte blocks so the dictionary spans dozens of distinct blocks.
+        builder.set_block_len(64);
+        let mut expected_matches = Vec::new();
+        for idx in 0u64..400 {
+            let key = if idx % 67 == 13 {
+                format!("hex{:04}_connection_reset", idx)
+            } else {
+                format!("hex{:04}_0123456789abcdef", idx)
+            };
+            if key.contains("nnec") {
+                expected_matches.push((key.clone().into_bytes(), idx));
+            }
+            builder.insert(key.as_bytes(), &idx).unwrap();
+        }
+        let dict = Dictionary::<MonotonicU64SSTable>::from_bytes(OwnedBytes::new(
+            builder.finish().unwrap(),
+        ))
+        .unwrap();
+
+        for required in [
+            None,
+            Some(RequiredBytes::One(b'n')),
+            Some(RequiredBytes::Two(b'N', b'n')),
+            Some(RequiredBytes::Three(b'z', b'N', b'n')),
+        ] {
+            let re = tantivy_fst::Regex::new(".*nnec.*").unwrap();
+            let mut stream = dict
+                .search(re)
+                .with_required_bytes(required)
+                .into_stream()
+                .unwrap();
+            let mut observed = Vec::new();
+            while stream.advance() {
+                assert_eq!(*stream.value(), stream.term_ord());
+                observed.push((stream.key().to_vec(), stream.term_ord()));
+            }
+            assert_eq!(observed, expected_matches);
+        }
     }
 
     // TODO add test for sparse search with a block of poison (starts with 0xffffffff) => such a
