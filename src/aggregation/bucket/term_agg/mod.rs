@@ -648,6 +648,14 @@ pub(crate) trait TermAggregationMap<K: AggregationMapKey = u64>:
     /// Increments the count and returns the bucket id slot associated with `key`.
     fn term_entry(&mut self, key: K, bucket_id_provider: &mut BucketIdProvider) -> Self::Slot;
 
+    /// Increments the count for `key` by `count` (`count > 0`) and returns its bucket id slot.
+    fn term_entry_count(
+        &mut self,
+        key: K,
+        count: u32,
+        bucket_id_provider: &mut BucketIdProvider,
+    ) -> Self::Slot;
+
     /// Returns the aggregation as a vector of `(key, bucket)` pairs, in any order.
     fn into_vec(self) -> Vec<(K, Bucket<Self::Slot>)>;
 }
@@ -748,6 +756,16 @@ impl<B: BucketIdSlot> TermAggregationMap for PagedTermMap<B> {
 
     #[inline]
     fn term_entry(&mut self, term_id: u64, bucket_id_provider: &mut BucketIdProvider) -> B {
+        self.term_entry_count(term_id, 1, bucket_id_provider)
+    }
+
+    #[inline]
+    fn term_entry_count(
+        &mut self,
+        term_id: u64,
+        count: u32,
+        bucket_id_provider: &mut BucketIdProvider,
+    ) -> B {
         let term_id = term_id as usize;
         let page_idx = term_id >> PAGE_SHIFT;
         let offset = term_id & PAGE_MASK;
@@ -765,11 +783,11 @@ impl<B: BucketIdSlot> TermAggregationMap for PagedTermMap<B> {
 
         if page.is_set(offset) {
             let bucket = &mut page.data[offset];
-            bucket.count += 1;
+            bucket.count += count;
             bucket.bucket_id
         } else {
             let mut bucket = Bucket::new(bucket_id_provider);
-            bucket.count = 1;
+            bucket.count = count;
             page.data[offset] = bucket;
             page.set_present(offset);
             bucket.bucket_id
@@ -818,6 +836,16 @@ impl<K: AggregationMapKey, B: BucketIdSlot> TermAggregationMap<K> for HashMapTer
 
     #[inline]
     fn term_entry(&mut self, key: K, bucket_id_provider: &mut BucketIdProvider) -> B {
+        self.term_entry_count(key, 1, bucket_id_provider)
+    }
+
+    #[inline]
+    fn term_entry_count(
+        &mut self,
+        key: K,
+        count: u32,
+        bucket_id_provider: &mut BucketIdProvider,
+    ) -> B {
         let bucket = match self.bucket_map.entry(key) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -825,7 +853,7 @@ impl<K: AggregationMapKey, B: BucketIdSlot> TermAggregationMap<K> for HashMapTer
                 entry.insert(Bucket::new(bucket_id_provider))
             }
         };
-        bucket.count += 1;
+        bucket.count += count;
         bucket.bucket_id
     }
 
@@ -924,6 +952,19 @@ impl<B: BucketIdSlot, const LANES: usize> TermAggregationMap for VecTermBuckets<
         bucket.bucket_id
     }
 
+    #[inline]
+    fn term_entry_count(
+        &mut self,
+        term_id: u64,
+        count: u32,
+        _bucket_id_provider: &mut BucketIdProvider,
+    ) -> B {
+        let next_count_lane = self.next_count_lane();
+        let bucket = &mut self.buckets[term_id as usize];
+        bucket.count_lanes[next_count_lane] += count;
+        bucket.bucket_id
+    }
+
     fn into_vec(self) -> Vec<(u64, Bucket<B>)> {
         self.buckets
             .into_iter()
@@ -974,6 +1015,16 @@ impl<B: BucketIdSlot> TermAggregationMap for LazyVecTermBuckets<B> {
     /// Add an occurrence of the given term id.
     #[inline]
     fn term_entry(&mut self, term_id: u64, bucket_id_provider: &mut BucketIdProvider) -> B {
+        self.term_entry_count(term_id, 1, bucket_id_provider)
+    }
+
+    #[inline]
+    fn term_entry_count(
+        &mut self,
+        term_id: u64,
+        count: u32,
+        bucket_id_provider: &mut BucketIdProvider,
+    ) -> B {
         // Panics if `term_id` exceeds the column's stored max value (corrupt column).
         let bucket = &mut self.buckets[term_id as usize];
         // Assign the id the first time the term is seen (`count == 0`). `B::assign` is a no-op for
@@ -981,7 +1032,7 @@ impl<B: BucketIdSlot> TermAggregationMap for LazyVecTermBuckets<B> {
         if bucket.count == 0 {
             bucket.bucket_id = B::assign(bucket_id_provider);
         }
-        bucket.count += 1;
+        bucket.count += count;
         bucket.bucket_id
     }
 
@@ -1058,6 +1109,79 @@ impl<TermMap: TermAggregationMap, B: SubAggBuffer> SegmentAggregationCollector
         let mem_pre = self.get_memory_consumption(parent_bucket_id);
 
         let req_data = &mut self.terms_req_data;
+
+        // Fast path for count-only leaf `terms` aggregations over full single-valued physical
+        // columns: when a 512-doc `BlockwiseLinear` block (or constant `Bitpacked`/`Linear` column)
+        // stores a single constant ordinal/value (`bit_width == 0 && slope == 0`), fold the entire
+        // matching document run `< block_end` into one `term_entry_count` update without unpacking
+        // per-document values into `val_cache`.
+        if self.sub_agg.is_none() {
+            if let Some(column) = req_data
+                .accessor
+                .as_physical_column()
+                .filter(|col| col.index.get_cardinality().is_full())
+            {
+                let term_buckets = &mut self.parent_buckets[parent_bucket_id as usize];
+                let column_values = column.values.as_ref();
+                let allowed_bs = req_data.allowed_term_ids.as_ref();
+                let mut remaining = docs;
+                while let Some(&first_doc) = remaining.first() {
+                    if let Some((const_val, block_end)) =
+                        column_values.constant_block_value_at(first_doc)
+                    {
+                        let run_len = if remaining[remaining.len() - 1] < block_end {
+                            remaining.len()
+                        } else {
+                            remaining.partition_point(|&doc| doc < block_end)
+                        };
+                        debug_assert!(run_len > 0);
+                        let is_allowed = match allowed_bs {
+                            Some(bs) => bs.contains(const_val as u32),
+                            None => true,
+                        };
+                        if is_allowed {
+                            term_buckets.term_entry_count(
+                                const_val,
+                                run_len as u32,
+                                &mut self.bucket_id_provider,
+                            );
+                        }
+                        remaining = &remaining[run_len..];
+                    } else {
+                        const PROBE_STRIDE_DOCS: u32 = 512;
+                        let next_probe_doc =
+                            ((first_doc / PROBE_STRIDE_DOCS) + 1).saturating_mul(PROBE_STRIDE_DOCS);
+                        let chunk_len = if remaining[remaining.len() - 1] < next_probe_doc {
+                            remaining.len()
+                        } else {
+                            remaining.partition_point(|&doc| doc < next_probe_doc)
+                        };
+                        agg_data
+                            .column_block_accessor
+                            .fetch_full_column_block(&remaining[..chunk_len], column_values);
+                        let it = agg_data.column_block_accessor.iter_vals();
+                        if let Some(bs) = allowed_bs {
+                            Self::collect_terms(
+                                it.filter(|&term_id| bs.contains(term_id as u32)),
+                                term_buckets,
+                                &mut self.bucket_id_provider,
+                            );
+                        } else {
+                            Self::collect_terms(it, term_buckets, &mut self.bucket_id_provider);
+                        }
+                        remaining = &remaining[chunk_len..];
+                    }
+                }
+                let mem_delta = self.get_memory_consumption(parent_bucket_id) - mem_pre;
+                if mem_delta > 0 {
+                    agg_data
+                        .context
+                        .limits
+                        .add_memory_consumed(mem_delta as u64)?;
+                }
+                return Ok(());
+            }
+        }
 
         agg_data
             .column_block_accessor
@@ -3949,6 +4073,70 @@ mod tests {
                 assert_eq!(exclude_buckets[0]["key"], "__NULL__");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_terms_agg_constant_block_fast_path_matches_mixed_and_filtered() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let service_field = schema_builder.add_text_field("service", STRING | FAST);
+        let severity_field = schema_builder.add_u64_field("severity", FAST | INDEXED);
+        let schema = schema_builder.build();
+        let index = Index::create_in_ram(schema);
+        let mut writer = index.writer_with_num_threads(1, 20_000_000)?;
+
+        // Write > 4 * 512 clustered documents with long constant runs and a mixed block so both
+        // `constant_block_value_at` (`Some`) and the non-constant fallback (`None`) execute within
+        // the same segment, including cross-block 64-doc collector batches.
+        for doc_idx in 0..2_500u64 {
+            let (svc, sev) = if doc_idx < 1_100 {
+                ("frontend", 9u64)
+            } else if doc_idx < 1_650 {
+                if doc_idx % 2 == 0 {
+                    ("checkout", 13u64)
+                } else {
+                    ("payment", 17u64)
+                }
+            } else {
+                ("cart", 9u64)
+            };
+            writer.add_document(doc!(service_field => svc, severity_field => sev))?;
+        }
+        writer.commit()?;
+
+        let agg_req: Aggregations = serde_json::from_value(json!({
+            "by_service": { "terms": { "field": "service", "size": 10 } },
+            "by_service_filtered": {
+                "terms": { "field": "service", "include": ["frontend", "payment"], "size": 10 }
+            },
+            "by_severity": { "terms": { "field": "severity", "size": 10 } }
+        }))?;
+        let res = exec_request(agg_req, &index)?;
+
+        assert_eq!(
+            res["by_service"]["buckets"],
+            json!([
+                { "key": "frontend", "doc_count": 1100 },
+                { "key": "cart", "doc_count": 850 },
+                { "key": "checkout", "doc_count": 275 },
+                { "key": "payment", "doc_count": 275 }
+            ])
+        );
+        assert_eq!(
+            res["by_service_filtered"]["buckets"],
+            json!([
+                { "key": "frontend", "doc_count": 1100 },
+                { "key": "payment", "doc_count": 275 }
+            ])
+        );
+        assert_eq!(
+            res["by_severity"]["buckets"],
+            json!([
+                { "key": 9, "doc_count": 1950 },
+                { "key": 13, "doc_count": 275 },
+                { "key": 17, "doc_count": 275 }
+            ])
+        );
         Ok(())
     }
 }

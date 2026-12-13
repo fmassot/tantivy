@@ -43,6 +43,17 @@ impl ColumnValues for LinearReader {
     fn num_vals(&self) -> u32 {
         self.stats.num_rows
     }
+
+    #[inline(always)]
+    fn constant_block_value_at(&self, idx: u32) -> Option<(u64, u32)> {
+        if idx >= self.stats.num_rows
+            || self.linear_params.bit_unpacker.bit_width() != 0
+            || self.linear_params.line.slope != 0
+        {
+            return None;
+        }
+        Some((self.linear_params.line.intercept, self.stats.num_rows))
+    }
 }
 
 /// Fastfield serializer, which tries to guess values by linear interpolation

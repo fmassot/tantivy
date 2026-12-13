@@ -75,6 +75,12 @@ where
         )
     }
 
+    #[inline(always)]
+    fn constant_block_value_at(&self, idx: u32) -> Option<(Output, u32)> {
+        let (from_val, block_end) = self.from_column.constant_block_value_at(idx)?;
+        Some((self.monotonic_mapping.mapping(from_val), block_end))
+    }
+
     fn min_value(&self) -> Output {
         let from_min_value = self.from_column.min_value();
         self.monotonic_mapping.mapping(from_min_value)
