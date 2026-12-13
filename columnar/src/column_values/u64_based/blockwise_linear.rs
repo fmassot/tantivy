@@ -95,7 +95,7 @@ impl BlockwiseLinearEstimator {
         }
 
         let column = VecColumn::from(std::mem::take(&mut self.block));
-        let line = Line::train(&column);
+        let mut line = Line::train(&column);
         self.block = column.into();
 
         let mut max_value = 0u64;
@@ -104,8 +104,16 @@ impl BlockwiseLinearEstimator {
             let val = buffer_val.wrapping_sub(interpolated_val);
             max_value = val.max(max_value);
         }
-        let bit_width = compute_num_bits(max_value) as usize;
-        self.values_num_bytes += (bit_width * self.block.len()).div_ceil(8) as u64;
+        let mut bit_width = compute_num_bits(max_value);
+        let flat_bit_width = compute_num_bits(block_max - block_min);
+        if line.slope != 0 && flat_bit_width <= bit_width {
+            line = Line {
+                slope: 0,
+                intercept: block_min,
+            };
+            bit_width = flat_bit_width;
+        }
+        self.values_num_bytes += ((bit_width as usize) * self.block.len()).div_ceil(8) as u64;
         self.meta_num_bytes += 1 + line.num_bytes();
     }
 }
@@ -177,23 +185,47 @@ impl BlockwiseLinearCodec {
             buffer.clear();
             buffer.extend((&mut vals).take(BLOCK_SIZE as usize));
 
+            let mut block_min = u64::MAX;
+            let mut block_max = 0u64;
             for buffer_val in buffer.iter_mut() {
-                *buffer_val = gcd_divider.divide(*buffer_val - stats.min_value);
+                let scaled = gcd_divider.divide(*buffer_val - stats.min_value);
+                block_min = block_min.min(scaled);
+                block_max = block_max.max(scaled);
+                *buffer_val = scaled;
             }
 
             // Avoid copying the buffer: it is moved into the `VecColumn`, and back.
             let column = VecColumn::from(std::mem::take(&mut buffer));
-            let line = Line::train(&column);
+            let mut line = Line::train(&column);
             buffer = column.into();
 
             assert!(!buffer.is_empty());
 
-            for (i, buffer_val) in buffer.iter_mut().enumerate() {
-                let interpolated_val = line.eval(i as u32);
-                *buffer_val = buffer_val.wrapping_sub(interpolated_val);
+            let flat_bit_width = compute_num_bits(block_max - block_min);
+            let mut max_residual = 0u64;
+            for (i, &scaled_val) in buffer.iter().enumerate() {
+                let residual = scaled_val.wrapping_sub(line.eval(i as u32));
+                max_residual = max_residual.max(residual);
             }
-
-            let bit_width = buffer.iter().copied().map(compute_num_bits).max().unwrap();
+            let mut bit_width = compute_num_bits(max_residual);
+            if line.slope != 0 && flat_bit_width <= bit_width {
+                // When linear interpolation does not reduce bit-width over a constant baseline
+                // (common on step blocks), prefer `slope = 0`: it shrinks the VInt footer, avoids
+                // wrapped-negative intercepts, and yields tighter block `[min, max]` bounds.
+                line = Line {
+                    slope: 0,
+                    intercept: block_min,
+                };
+                bit_width = flat_bit_width;
+                for buffer_val in buffer.iter_mut() {
+                    *buffer_val -= block_min;
+                }
+            } else {
+                for (i, buffer_val) in buffer.iter_mut().enumerate() {
+                    let interpolated_val = line.eval(i as u32);
+                    *buffer_val = buffer_val.wrapping_sub(interpolated_val);
+                }
+            }
 
             for &buffer_val in &buffer {
                 bit_packer.write(buffer_val, bit_width, wrt)?;
@@ -361,9 +393,11 @@ impl BlockwiseLinearReader {
     }
 
     /// Computes sound `(min_val, max_val)` bounds for `block_id` from block metadata alone,
-    /// returning `None` if `block_id` is out of bounds or arithmetic would wrap `u64`.
+    /// returning `None` if `block_id` is out of bounds or arithmetic could wrap `u64`.
     #[inline]
     pub fn compute_block_bounds(&self, block_id: usize) -> Option<(u64, u64)> {
+        const TWO_POW_64: i128 = 1i128 << 64;
+
         let block = self.blocks.get(block_id)?;
         let block_start = (block_id as u32).checked_mul(BLOCK_SIZE)?;
         if block_start >= self.stats.num_rows {
@@ -371,47 +405,68 @@ impl BlockwiseLinearReader {
         }
         let block_len = (self.stats.num_rows - block_start).min(BLOCK_SIZE);
         let bit_width = block.bit_unpacker.bit_width();
-        if bit_width >= 64 {
+        if bit_width >= 63 {
             return None;
         }
-        let max_diff = (1u64 << bit_width) - 1;
+        let max_diff = ((1u64 << bit_width) - 1) as i128;
         let last_x = (block_len - 1) as u64;
         let slope = block.line.slope;
-        let intercept = block.line.intercept;
-        let (min_interp, max_interp) = if last_x == 0 || slope == 0 {
-            (intercept, intercept)
+        let (min_lin, max_lin): (i128, i128) = if last_x == 0 || slope == 0 {
+            (0, 0)
         } else if (slope as i64) >= 0 {
             let max_prod = last_x.checked_mul(slope)?;
             let max_delta = max_prod >> 32;
             if max_delta > i32::MAX as u64 {
                 return None;
             }
-            (intercept, intercept.checked_add(max_delta)?)
+            (0, max_delta as i128)
         } else {
             let neg_slope = slope.wrapping_neg();
             let max_prod = last_x.checked_mul(neg_slope)?;
-            let max_drop = 1u64.checked_add((max_prod - 1) >> 32)?;
-            if max_drop > (1u64 << 31) {
-                return None;
+            if max_prod == 0 {
+                (0, 0)
+            } else {
+                let max_drop = 1u64.checked_add((max_prod - 1) >> 32)?;
+                if max_drop > (1u64 << 31) {
+                    return None;
+                }
+                (-(max_drop as i128), 0)
             }
-            (intercept.checked_sub(max_drop)?, intercept)
         };
-        let max_unscaled = max_interp.checked_add(max_diff)?;
+
         let gcd = self.stats.gcd.get();
+        let scaled_amplitude = (self.stats.max_value - self.stats.min_value) / gcd;
+        let intercept = block.line.intercept;
+        // `Line::train` computes `intercept` modulo `2^64`, so blocks near `stats.min_value` whose
+        // positive slope dips below `y` at `x > 0` store a small negative intercept wrapped near
+        // `u64::MAX`. Choose the representative closest to `[0, scaled_amplitude]` and verify in
+        // exact `i128` arithmetic that `y ≡ S (mod 2^64)` with `y ∈ [0, scaled_amplitude]` admits
+        // only `y == S` (`|y - S| < 2^64`).
+        let intercept_signed = if intercept <= scaled_amplitude {
+            intercept as i128
+        } else {
+            (intercept as i128) - TWO_POW_64
+        };
+        let s_min = intercept_signed + min_lin;
+        let s_max = intercept_signed + max_lin + max_diff;
+        let amp_i128 = scaled_amplitude as i128;
+        if s_min <= amp_i128 - TWO_POW_64 || s_max >= TWO_POW_64 {
+            return None;
+        }
+        let min_scaled = s_min.max(0);
+        let max_scaled = s_max.min(amp_i128);
+        if min_scaled > max_scaled {
+            return None;
+        }
         let min_val = self
             .stats
             .min_value
-            .checked_add(gcd.checked_mul(min_interp)?)?;
+            .checked_add(gcd.checked_mul(min_scaled as u64)?)?;
         let max_val = self
             .stats
             .min_value
-            .checked_add(gcd.checked_mul(max_unscaled)?)?;
-        let clamped_min = min_val.max(self.stats.min_value);
-        let clamped_max = max_val.min(self.stats.max_value);
-        if clamped_min > clamped_max {
-            return None;
-        }
-        Some((clamped_min, clamped_max))
+            .checked_add(gcd.checked_mul(max_scaled as u64)?)?;
+        Some((min_val, max_val))
     }
 }
 
@@ -712,5 +767,92 @@ mod tests {
             "expected < 1 byte/doc with BlockwiseLinear, got {} bytes for {num_docs} docs",
             out.len()
         );
+    }
+
+    #[test]
+    fn test_compute_block_bounds_handles_wrapped_negative_intercept_and_step_blocks() {
+        use std::num::NonZeroU64;
+
+        use crate::column_values::{CodecType, serialize_and_load_u64_based_column_values};
+
+        // 1. Construct a block whose positive slope dips to `y = 0` mid-block so `Line::train`
+        // produces a wrapped-negative `intercept` near `u64::MAX`, plus a second block raising
+        // `stats.max_value` to a 60-second millisecond-precision split span (`57_000 ms`).
+        let base_ts: u64 = (1u64 << 63) + 1_758_585_600_000_000_000;
+        let gcd = 1_000_000u64;
+        let mut block0_scaled: Vec<u64> = (0..512u64)
+            .map(|idx| {
+                if idx == 0 {
+                    10
+                } else if idx == 256 {
+                    0
+                } else {
+                    10 + (idx * 200) / 511
+                }
+            })
+            .collect();
+        let col0 = VecColumn::from(block0_scaled.clone());
+        let trained_line = Line::train(&col0);
+        assert!(
+            trained_line.intercept > (1u64 << 63),
+            "expected wrapped-negative intercept, got {}",
+            trained_line.intercept
+        );
+        // Directly construct a reader with that wrapped-negative-intercept block (matching
+        // pre-existing on-disk splits) and verify `compute_block_bounds` returns tight `Some`.
+        for (idx, val) in block0_scaled.iter_mut().enumerate() {
+            *val = val.wrapping_sub(trained_line.eval(idx as u32));
+        }
+        let bit_width = block0_scaled
+            .iter()
+            .copied()
+            .map(compute_num_bits)
+            .max()
+            .unwrap();
+        let mut packed = Vec::new();
+        let mut packer = BitPacker::new();
+        for &residual in &block0_scaled {
+            packer.write(residual, bit_width, &mut packed).unwrap();
+        }
+        packer.close(&mut packed).unwrap();
+        let reader = BlockwiseLinearReader {
+            blocks: Arc::from(vec![Block {
+                line: trained_line,
+                bit_unpacker: BitUnpacker::new(bit_width),
+                data_start_offset: 0,
+            }]),
+            data: BlockPayload::Eager(OwnedBytes::new(packed)),
+            stats: ColumnStats {
+                min_value: base_ts,
+                max_value: base_ts + 57_000 * gcd,
+                num_rows: 512,
+                gcd: NonZeroU64::new(gcd).unwrap(),
+            },
+        };
+        let (lo, hi) = reader
+            .compute_block_bounds(0)
+            .expect("wrapped-negative intercept block must return sound bounds");
+        for row_idx in 0..512u32 {
+            let actual = reader.get_val(row_idx);
+            assert!(
+                lo <= actual && actual <= hi,
+                "row {row_idx}: {actual} outside [{lo}, {hi}]"
+            );
+        }
+        assert!(hi - lo < 1_000 * gcd);
+
+        // 2. Step block (`400` values at `1000`, `112` values at `1004`, `512` at `50001` so
+        // `stats.gcd == gcd`): serializer must prefer `slope == 0` so `compute_block_bounds`
+        // spans `[1000, 1007]` instead of adding a sloped `max_delta`.
+        let mut step_vals: Vec<u64> = vec![base_ts + 1_000 * gcd; 400];
+        step_vals.extend(std::iter::repeat_n(base_ts + 1_004 * gcd, 112));
+        step_vals.extend(std::iter::repeat_n(base_ts + 50_001 * gcd, 512));
+        let step_col = serialize_and_load_u64_based_column_values::<u64>(
+            &&step_vals[..],
+            &[CodecType::BlockwiseLinear],
+        );
+        let (step_lo, step_hi) = step_col.block_value_bounds(0).unwrap();
+        assert_eq!(step_lo, base_ts + 1_000 * gcd);
+        assert_eq!(step_hi, base_ts + 1_007 * gcd);
     }
 }
