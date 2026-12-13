@@ -9,6 +9,8 @@ use crate::index::SegmentReader;
 use crate::postings::TermInfo;
 use crate::query::{BitSetDocSet, ConstScorer, Explanation, Scorer, Weight};
 use crate::schema::{Field, IndexRecordOption};
+#[cfg(feature = "quickwit")]
+use crate::termdict::RequiredBytes;
 use crate::termdict::{TermDictionary, TermStreamer, WithoutKeys};
 use crate::{DocId, Score, TantivyError};
 
@@ -20,6 +22,8 @@ pub struct AutomatonWeight<A> {
     // We apply additional filtering based on the given JSON path, when searching within the term
     // dictionary. This prevents terms from unrelated paths from matching the search criteria.
     json_path_bytes: Option<Box<[u8]>>,
+    #[cfg(feature = "quickwit")]
+    required_bytes: Option<RequiredBytes>,
 }
 
 impl<A> AutomatonWeight<A>
@@ -33,6 +37,8 @@ where
             field,
             automaton: automaton.into(),
             json_path_bytes: None,
+            #[cfg(feature = "quickwit")]
+            required_bytes: None,
         }
     }
 
@@ -46,7 +52,16 @@ where
             field,
             automaton: automaton.into(),
             json_path_bytes: Some(json_path_bytes.to_vec().into_boxed_slice()),
+            #[cfg(feature = "quickwit")]
+            required_bytes: None,
         }
+    }
+
+    /// Attaches an optional required-bytes SSTable block pre-filter.
+    #[cfg(feature = "quickwit")]
+    pub fn with_required_bytes(mut self, required_bytes: Option<RequiredBytes>) -> Self {
+        self.required_bytes = required_bytes;
+        self
     }
 
     fn automaton_stream<'a>(
@@ -56,6 +71,10 @@ where
         let automaton: &A = &self.automaton;
         // Matching terms are only used for their `TermInfo`.
         let mut term_stream_builder = term_dict.search(automaton).without_keys();
+        #[cfg(feature = "quickwit")]
+        {
+            term_stream_builder = term_stream_builder.with_required_bytes(self.required_bytes);
+        }
 
         if let Some(json_path_bytes) = &self.json_path_bytes {
             term_stream_builder = term_stream_builder.ge(json_path_bytes);
