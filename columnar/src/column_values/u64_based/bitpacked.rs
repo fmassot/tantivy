@@ -93,6 +93,14 @@ impl<const NUM_BITS: u8> ColumnValues for BitpackedReader<NUM_BITS> {
         self.stats.num_rows
     }
 
+    #[inline(always)]
+    fn constant_block_value_at(&self, idx: u32) -> Option<(u64, u32)> {
+        if idx >= self.stats.num_rows || self.unpacker().bit_width() != 0 {
+            return None;
+        }
+        Some((self.stats.min_value, self.stats.num_rows))
+    }
+
     fn get_row_ids_for_value_range(
         &self,
         range: RangeInclusive<u64>,
