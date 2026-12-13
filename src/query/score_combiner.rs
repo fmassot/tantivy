@@ -13,6 +13,11 @@ pub trait ScoreCombiner: Default + Clone + Send + Copy + 'static {
     /// see every matching term, so it must not be pruned this way.
     const SUPPORTS_BLOCK_WAND: bool = false;
 
+    /// Whether this combiner ignores document scores completely (`DoNothingCombiner`).
+    ///
+    /// Scorers can use faster bitset/count execution paths when scores are never observed.
+    const IGNORES_SCORE: bool = false;
+
     /// Aggregates the score combiner with the given scorer.
     ///
     /// The `ScoreCombiner` may decide to call `.scorer.score()`
@@ -34,6 +39,8 @@ pub trait ScoreCombiner: Default + Clone + Send + Copy + 'static {
 pub struct DoNothingCombiner;
 
 impl ScoreCombiner for DoNothingCombiner {
+    const IGNORES_SCORE: bool = true;
+
     fn update<TScorer: Scorer>(&mut self, _scorer: &mut TScorer) {}
 
     fn clear(&mut self) {}
