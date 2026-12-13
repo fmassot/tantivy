@@ -85,6 +85,20 @@ where
         self.monotonic_mapping.mapping(from_max_value)
     }
 
+    #[inline(always)]
+    fn block_len(&self) -> Option<u32> {
+        self.from_column.block_len()
+    }
+
+    #[inline(always)]
+    fn block_value_bounds(&self, block_id: usize) -> Option<(Output, Output)> {
+        let (lo, hi) = self.from_column.block_value_bounds(block_id)?;
+        Some((
+            self.monotonic_mapping.mapping(lo),
+            self.monotonic_mapping.mapping(hi),
+        ))
+    }
+
     fn num_vals(&self) -> u32 {
         self.from_column.num_vals()
     }

@@ -54,7 +54,9 @@ use sstable::VoidSSTable;
 pub use term_cache::{StrTermCache, TermCache};
 pub use value::{NumericalType, NumericalValue};
 
-pub use self::dynamic_column::{ColumnSpaceUsage, DynamicColumn, DynamicColumnHandle};
+pub use self::dynamic_column::{
+    BlockwiseLinearColumnMeta, ColumnSpaceUsage, DynamicColumn, DynamicColumnHandle,
+};
 
 pub type RowId = u32;
 pub type DocId = u32;

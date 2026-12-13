@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use columnar::ColumnType;
+use columnar::{ColumnIndex, ColumnType};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use tantivy_bitpacker::minmax;
@@ -544,6 +544,70 @@ impl<B: BucketIdSlot, const SOURCE_CONTAINS_MULTIVALUES: bool> SegmentAggregatio
         let offset = self.req_data.offset;
         let get_bucket_pos = |val| get_bucket_pos_f64(val, interval, offset) as i64;
 
+        // Fast path for single-valued leaf histograms over full BlockwiseLinear columns:
+        // count entire 512-doc block runs from block (min, max) metadata whenever all values in
+        // the block fall inside a single histogram bucket (or outside `bounds`), unpacking
+        // individual values only on blocks that straddle a bucket or bound boundary.
+        if !SOURCE_CONTAINS_MULTIVALUES && self.sub_agg.is_none() {
+            if let Some(physical_col) = self.req_data.accessor.as_physical_column() {
+                if matches!(physical_col.index, ColumnIndex::Full)
+                    && physical_col.values.block_len() == Some(512)
+                {
+                    let mut run_start = 0usize;
+                    while run_start < docs.len() {
+                        let block_id = (docs[run_start] >> 9) as usize;
+                        let mut run_end = run_start + 1;
+                        while run_end < docs.len() && (docs[run_end] >> 9) as usize == block_id {
+                            run_end += 1;
+                        }
+                        match classify_histogram_block_bounds(
+                            physical_col.values.block_value_bounds(block_id),
+                            self.column_type,
+                            bounds,
+                            interval,
+                            offset,
+                        ) {
+                            BlockBucketClass::OutsideBounds => {}
+                            BlockBucketClass::SingleBucket(bucket_pos) => {
+                                let bucket = store.get_or_create(
+                                    bucket_pos,
+                                    &mut self.bucket_id_provider,
+                                    |pos| get_bucket_key_from_pos(pos as f64, interval, offset),
+                                );
+                                bucket.doc_count += (run_end - run_start) as u64;
+                            }
+                            BlockBucketClass::NeedsPerDocValues => {
+                                for &doc in &docs[run_start..run_end] {
+                                    let raw_val = physical_col.values.get_val(doc);
+                                    let val = f64_from_fastfield_u64(raw_val, self.column_type);
+                                    if bounds.contains(val) {
+                                        let bucket = store.get_or_create(
+                                            get_bucket_pos(val),
+                                            &mut self.bucket_id_provider,
+                                            |pos| {
+                                                get_bucket_key_from_pos(
+                                                    pos as f64, interval, offset,
+                                                )
+                                            },
+                                        );
+                                        bucket.doc_count += 1;
+                                    }
+                                }
+                            }
+                        }
+                        run_start = run_end;
+                    }
+                    if let Some(mem_delta) = self
+                        .get_memory_consumption(parent_bucket_id)
+                        .checked_sub(mem_pre)
+                    {
+                        agg_data.context.limits.add_memory_consumed(mem_delta)?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
         let accessor = &mut agg_data.column_block_accessor;
         accessor.fetch_block_with_missing_unique_per_doc(
             docs,
@@ -788,6 +852,42 @@ fn build_histogram_collector_with_cardinality<const SOURCE_CONTAINS_MULTIVALUES:
             SOURCE_CONTAINS_MULTIVALUES,
         >::from_req_and_validate(req_data, sub_agg)))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockBucketClass {
+    OutsideBounds,
+    SingleBucket(i64),
+    NeedsPerDocValues,
+}
+
+#[inline]
+pub(crate) fn classify_histogram_block_bounds(
+    block_bounds: Option<(u64, u64)>,
+    column_type: ColumnType,
+    bounds: HistogramBounds,
+    interval: f64,
+    offset: f64,
+) -> BlockBucketClass {
+    let Some((lo_u64, hi_u64)) = block_bounds else {
+        return BlockBucketClass::NeedsPerDocValues;
+    };
+    let lo_f64 = f64_from_fastfield_u64(lo_u64, column_type);
+    let hi_f64 = f64_from_fastfield_u64(hi_u64, column_type);
+    if lo_f64.is_nan() || hi_f64.is_nan() {
+        return BlockBucketClass::NeedsPerDocValues;
+    }
+    if hi_f64 < bounds.min || lo_f64 > bounds.max {
+        return BlockBucketClass::OutsideBounds;
+    }
+    if lo_f64 >= bounds.min && hi_f64 <= bounds.max {
+        let lo_bucket = get_bucket_pos_f64(lo_f64, interval, offset) as i64;
+        let hi_bucket = get_bucket_pos_f64(hi_f64, interval, offset) as i64;
+        if lo_bucket == hi_bucket {
+            return BlockBucketClass::SingleBucket(lo_bucket);
+        }
+    }
+    BlockBucketClass::NeedsPerDocValues
 }
 
 #[inline]
