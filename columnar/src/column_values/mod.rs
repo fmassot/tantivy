@@ -70,6 +70,17 @@ pub trait ColumnValues<T: PartialOrd = u64>: Send + Sync + DowncastSync {
         (self.get_val(idx), self.get_val(idx + 1))
     }
 
+    /// If `idx` lies in a codec block whose elements in `[idx..block_end)` are guaranteed to be
+    /// identically equal without unpacking per-row residuals, returns `Some((value, block_end))`
+    /// with `idx < block_end <= self.num_vals()`.
+    ///
+    /// Count-only bucket aggregations (such as `terms` aggregations without sub-aggregations) can
+    /// fold an entire run of matching documents `< block_end` into a single bucket count addition.
+    #[inline(always)]
+    fn constant_block_value_at(&self, _idx: u32) -> Option<(T, u32)> {
+        None
+    }
+
     /// Allows to push down multiple fetch calls, to avoid dynamic dispatch overhead.
     ///
     /// idx and output should have the same length
@@ -235,6 +246,11 @@ impl<T: Copy + PartialOrd + Debug + 'static> ColumnValues<T> for Arc<dyn ColumnV
     #[inline(always)]
     fn get_pair(&self, idx: u32) -> (T, T) {
         self.as_ref().get_pair(idx)
+    }
+
+    #[inline(always)]
+    fn constant_block_value_at(&self, idx: u32) -> Option<(T, u32)> {
+        self.as_ref().constant_block_value_at(idx)
     }
 
     #[inline(always)]

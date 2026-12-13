@@ -579,6 +579,23 @@ impl ColumnValues for BlockwiseLinearReader {
     fn num_vals(&self) -> u32 {
         self.stats.num_rows
     }
+
+    #[inline(always)]
+    fn constant_block_value_at(&self, idx: u32) -> Option<(u64, u32)> {
+        if idx >= self.stats.num_rows {
+            return None;
+        }
+        let block_id = (idx / BLOCK_SIZE) as usize;
+        let block = &self.blocks[block_id];
+        if block.bit_unpacker.bit_width() != 0 || block.line.slope != 0 {
+            return None;
+        }
+        let val = self.stats.min_value + self.stats.gcd.get().wrapping_mul(block.line.intercept);
+        let block_end = ((block_id as u32) + 1)
+            .saturating_mul(BLOCK_SIZE)
+            .min(self.stats.num_rows);
+        Some((val, block_end))
+    }
 }
 
 #[cfg(test)]
