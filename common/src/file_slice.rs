@@ -48,6 +48,21 @@ pub trait FileHandle: 'static + Send + Sync + HasLen + fmt::Debug {
             .then(move |range| self.read_bytes_async(range))
             .boxed()
     }
+
+    /// Warms multiple byte ranges into any intermediate directory cache layer.
+    ///
+    /// Callers should pass non-overlapping ranges sorted by `start` for best coalescing behavior.
+    /// The default implementation calls `read_bytes_async` sequentially on each non-empty range;
+    /// caching directories can override this to batch range fetches through `stream_ranges`.
+    #[cfg(feature = "quickwit")]
+    async fn warm_byte_ranges_async(&self, ranges: &[Range<usize>]) -> io::Result<()> {
+        for range in ranges {
+            if !range.is_empty() {
+                self.read_bytes_async(range.clone()).await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -307,6 +322,32 @@ impl FileSlice {
             .await
     }
 
+    #[cfg(feature = "quickwit")]
+    #[doc(hidden)]
+    pub async fn warm_byte_ranges_async(&self, ranges: &[Range<usize>]) -> io::Result<()> {
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        let base = self.range.start;
+        let limit = self.len();
+        let mut translated = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            assert!(
+                range.end <= limit,
+                "`to` exceeds the fileslice length ({} > {})",
+                range.end,
+                limit
+            );
+            if !range.is_empty() {
+                translated.push(base + range.start..base + range.end);
+            }
+        }
+        if translated.is_empty() {
+            return Ok(());
+        }
+        self.data.warm_byte_ranges_async(&translated).await
+    }
+
     /// Splits the FileSlice at the given offset and return two file slices.
     /// `file_slice[..split_offset]` and `file_slice[split_offset..]`.
     ///
@@ -375,6 +416,11 @@ impl FileHandle for FileSlice {
         self.data.stream_ranges(Box::new(
             ranges.map(move |range| offset + range.start..offset + range.end),
         ))
+    }
+
+    #[cfg(feature = "quickwit")]
+    async fn warm_byte_ranges_async(&self, ranges: &[Range<usize>]) -> io::Result<()> {
+        FileSlice::warm_byte_ranges_async(self, ranges).await
     }
 }
 
