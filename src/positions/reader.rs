@@ -65,6 +65,9 @@ impl PositionReader {
     ///
     /// Panics if there are not that many remaining blocks.
     fn advance_num_blocks(&mut self, num_blocks: usize) {
+        if num_blocks == 0 {
+            return;
+        }
         let num_bits: usize = self.bit_widths.as_ref()[..num_blocks]
             .iter()
             .cloned()
@@ -101,30 +104,35 @@ impl PositionReader {
         self.block_offset = self.anchor_offset + (block_rel_id * COMPRESSION_BLOCK_SIZE) as u64;
     }
 
-    /// Fills a buffer with the positions `[offset..offset+output.len())` integers.
-    ///
-    /// This function is optimized to be called with increasing values of `offset`.
-    pub fn read(&mut self, mut offset: u64, mut output: &mut [u32]) {
+    /// Positions `self.block_decoder` and `self.anchor_offset` on the block containing `offset`.
+    #[inline]
+    fn prepare_block_for_offset(&mut self, offset: u64) {
         if offset < self.anchor_offset {
             self.reset();
         }
         let delta_to_block_offset = offset as i64 - self.block_offset as i64;
-        if !(0..128).contains(&delta_to_block_offset) {
-            // The first position is not within the first block.
-            // (Note that it could be before or after)
-            // We need to possibly skip a few blocks, and decompress the first relevant  block.
+        if !(0..COMPRESSION_BLOCK_SIZE as i64).contains(&delta_to_block_offset) {
+            // The first position is not within the currently loaded block.
+            // Skip intermediate bitpacked blocks and decompress the target block.
             let delta_to_anchor_offset = offset - self.anchor_offset;
             let num_blocks_to_skip =
                 (delta_to_anchor_offset / (COMPRESSION_BLOCK_SIZE as u64)) as usize;
             self.advance_num_blocks(num_blocks_to_skip);
             self.load_block(0);
-        } else {
-            // The request offset is within the loaded block.
-            // We still need to advance anchor_offset to our current block.
+        } else if self.block_offset != self.anchor_offset {
+            // The requested offset is within the loaded block, but a prior multi-block read left
+            // `anchor_offset` behind `block_offset`; align `anchor_offset` to `block_offset`.
             let num_blocks_to_skip =
                 ((self.block_offset - self.anchor_offset) / COMPRESSION_BLOCK_SIZE as u64) as usize;
             self.advance_num_blocks(num_blocks_to_skip);
         }
+    }
+
+    /// Fills a buffer with the positions `[offset..offset+output.len())` integers.
+    ///
+    /// This function is optimized to be called with increasing values of `offset`.
+    pub fn read(&mut self, mut offset: u64, mut output: &mut [u32]) {
+        self.prepare_block_for_offset(offset);
 
         // At this point, the block containing offset is loaded, and anchor has
         // been updated to point to it as well.
@@ -144,6 +152,42 @@ impl PositionReader {
             // we load block #i if necessary.
             offset += remaining_in_block as u64;
             self.load_block(i);
+        }
+    }
+
+    /// Reads `count` position deltas starting at `offset`, accumulates them onto
+    /// `initial_accumulator`, and appends the resulting absolute positions directly to `output`
+    /// in a single pass without zero-initializing `output` first.
+    #[inline]
+    pub(crate) fn append_cumulative(
+        &mut self,
+        mut offset: u64,
+        mut remaining: usize,
+        initial_accumulator: u32,
+        output: &mut Vec<u32>,
+    ) {
+        if remaining == 0 {
+            return;
+        }
+        self.prepare_block_for_offset(offset);
+        output.reserve(remaining);
+        let mut cumulative = initial_accumulator;
+        for block_rel_id in 1.. {
+            let offset_in_block = (offset as usize) % COMPRESSION_BLOCK_SIZE;
+            let available_in_block = COMPRESSION_BLOCK_SIZE - offset_in_block;
+            let take = remaining.min(available_in_block);
+            let deltas =
+                &self.block_decoder.output_array()[offset_in_block..offset_in_block + take];
+            output.extend(deltas.iter().map(|&delta| {
+                cumulative += delta;
+                cumulative
+            }));
+            remaining -= take;
+            if remaining == 0 {
+                break;
+            }
+            offset += take as u64;
+            self.load_block(block_rel_id);
         }
     }
 }

@@ -25,6 +25,11 @@ fn max_score<I: Iterator<Item = Score>>(mut it: I) -> Option<Score> {
 pub struct BlockSegmentPostings {
     pub(crate) doc_decoder: BlockDecoder,
     block_loaded: bool,
+    /// Index up to which `freq_prefix_sum` equals
+    /// `sum(freq_decoder.output_array()[..freq_prefix_idx])` for the currently loaded block.
+    /// Reset to `0` whenever a new block is loaded.
+    freq_prefix_idx: u8,
+    freq_prefix_sum: u32,
     freq_decoder: BlockDecoder,
     freq_reading_option: FreqReadingOption,
     block_max_score_cache: Option<Score>,
@@ -127,6 +132,8 @@ impl BlockSegmentPostings {
         let mut block_segment_postings = BlockSegmentPostings {
             doc_decoder: BlockDecoder::with_val(TERMINATED),
             block_loaded: false,
+            freq_prefix_idx: 0,
+            freq_prefix_sum: 0,
             freq_decoder: BlockDecoder::with_val(1),
             freq_reading_option,
             block_max_score_cache: None,
@@ -313,8 +320,31 @@ impl BlockSegmentPostings {
         docs_before_block + within as u32
     }
 
-    pub(crate) fn position_offset(&self) -> u64 {
-        self.skip_reader.position_offset()
+    /// Returns the absolute position offset of the document at `idx_in_block` within the
+    /// currently loaded block (`self.skip_reader.position_offset() + sum(freqs[..idx_in_block])`).
+    ///
+    /// Maintains an incremental prefix sum across non-decreasing `idx_in_block` accesses within
+    /// the same block so scanning or seeking forward through a 128-document block is O(1)
+    /// amortized instead of O(COMPRESSION_BLOCK_SIZE^2).
+    #[inline]
+    pub(crate) fn position_offset_for_doc(&mut self, idx_in_block: usize) -> u64 {
+        debug_assert!(self.block_is_loaded());
+        let freqs = self.freq_decoder.output_array();
+        debug_assert!(!freqs.is_empty(), "No positions available");
+        let cached_idx = self.freq_prefix_idx as usize;
+        let prefix_sum = if idx_in_block >= cached_idx {
+            let delta_sum: u32 = freqs[cached_idx..idx_in_block].iter().copied().sum();
+            let updated_sum = self.freq_prefix_sum + delta_sum;
+            self.freq_prefix_idx = idx_in_block as u8;
+            self.freq_prefix_sum = updated_sum;
+            updated_sum
+        } else {
+            let recomputed_sum: u32 = freqs[..idx_in_block].iter().copied().sum();
+            self.freq_prefix_idx = idx_in_block as u8;
+            self.freq_prefix_sum = recomputed_sum;
+            recomputed_sum
+        };
+        self.skip_reader.position_offset() + u64::from(prefix_sum)
     }
 
     /// Dangerous API! This calls seeks the next block on the skip list,
@@ -386,6 +416,8 @@ impl BlockSegmentPostings {
                 );
             }
         }
+        self.freq_prefix_idx = 0;
+        self.freq_prefix_sum = 0;
         self.block_loaded = true;
     }
 
@@ -402,6 +434,8 @@ impl BlockSegmentPostings {
         BlockSegmentPostings {
             doc_decoder: BlockDecoder::with_val(TERMINATED),
             block_loaded: true,
+            freq_prefix_idx: 0,
+            freq_prefix_sum: 0,
             freq_decoder: BlockDecoder::with_val(1),
             freq_reading_option: FreqReadingOption::NoFreq,
             block_max_score_cache: None,
