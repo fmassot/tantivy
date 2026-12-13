@@ -848,7 +848,8 @@ mod tests {
         let dict: Dictionary<MonotonicU64SSTable> =
             Dictionary::from_bytes(OwnedBytes::new(dict_builder.finish()?))?;
 
-        let test_cases: [(&str, fn(&[u8]) -> bool); 5] = [
+        type KeyPredicate = fn(&[u8]) -> bool;
+        let test_cases: [(&str, KeyPredicate); 5] = [
             (".*nnec.*", |key| {
                 key.windows(4).any(|window| window == b"nnec")
             }),

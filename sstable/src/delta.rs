@@ -374,15 +374,14 @@ where TValueReader: value::ValueReader
             self.block_reader.advance(consumed_len);
             if let (Some(required_bytes), Some(block_len)) =
                 (self.required_bytes, self.value_reader.block_len())
+                && !required_bytes.matches_slice(self.block_reader.buffer())
             {
-                if !required_bytes.matches_slice(self.block_reader.buffer()) {
-                    match &mut jump {
-                        OrdinalJump::Relative(skipped) => *skipped += block_len as u64,
-                        OrdinalJump::Absolute(ordinal) => *ordinal += block_len as u64,
-                    }
-                    self.block_reader.skip_block_remainder();
-                    continue;
+                match &mut jump {
+                    OrdinalJump::Relative(skipped) => *skipped += block_len as u64,
+                    OrdinalJump::Absolute(ordinal) => *ordinal += block_len as u64,
                 }
+                self.block_reader.skip_block_remainder();
+                continue;
             }
             self.pending_jump = jump;
             self.idx = 0;
